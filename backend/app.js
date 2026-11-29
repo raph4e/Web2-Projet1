@@ -28,7 +28,7 @@ if (process.env.NODE_ENV !== "test") {
 }
 
 // Déclaration des middlewares pour gérer les requêtes CORS et le parsing du JSON
-app.use(cors({ origin: "http://localhost:5173", credentials: true }));
+app.use(cors({ origin: process.env.FRONTEND_URL ?? "http://localhost:5173", credentials: true }));
 app.use(express.json());
 app.use(auth);
 

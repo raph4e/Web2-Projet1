@@ -72,7 +72,7 @@ auth.get('/api/auth/callback', async (req, res) => {
   writeSession(res, { accountId: account.id });
 
   // Redirection vers la page d'accueil après l'authentification réussie
-  res.redirect('http://localhost:5173/');
+  res.redirect(process.env.FRONTEND_URL ?? 'http://localhost:5173/');
 });
 
 // Route pour la déconnexion de l'utilisateur

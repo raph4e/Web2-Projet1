@@ -56,7 +56,7 @@ function App() {
 
     const actualiserCompte = useCallback(async () => {
         try {
-            const compteResponse = await fetch("http://localhost:3000/api/me", {
+            const compteResponse = await fetch("/api/me", {
                 credentials: "include",
                 cache: "no-store",
             });
@@ -91,7 +91,7 @@ function App() {
             socketRef.current.disconnect();
         }
 
-        socketRef.current = io("http://localhost:3000", {
+        socketRef.current = io({
             withCredentials: true,
             auth: token ? { token } : {}
         });
@@ -172,7 +172,7 @@ function App() {
 
     // Vérifie si l'utilisateur est déjà connecté en récupérant les informations de son compte depuis le backend
     useEffect(() => {
-        fetch("http://localhost:3000/api/me", { credentials: "include" })
+        fetch("/api/me", { credentials: "include" })
             .then(async (response) => {
                 if (!response.ok) return;
                 const dataCompte = await response.json();
@@ -181,7 +181,7 @@ function App() {
 
                 // Retrouve automatiquement une partie active après un rechargement
                 if (dataCompte?.id) {
-                    fetch(`http://localhost:3000/api/joueurs/${dataCompte.id}/parties`, {
+                    fetch(`/api/joueurs/${dataCompte.id}/parties`, {
                         credentials: "include",
                     })
                         .then(async (res) => {
@@ -209,7 +209,7 @@ function App() {
         const chargerParties = async () => {
             setChargementParties(true);
             try {
-                const res = await fetch("http://localhost:3000/api/parties", {
+                const res = await fetch("/api/parties", {
                     credentials: "include",
                 });
                 if (res.ok && actif) {
@@ -242,7 +242,7 @@ function App() {
         try {
             await quitterPartie();
 
-            const response = await fetch("http://localhost:3000/api/parties", {
+            const response = await fetch("/api/parties", {
                 method: "POST",
                 credentials: "include",
                 headers: { "content-type": "application/json" },
@@ -269,7 +269,7 @@ function App() {
 
         try {
             if (!estSpectateur && partie?.statut !== "terminee" && !partieQuittee) {
-                const response = await fetch(`http://localhost:3000/api/parties/${codePartie}`, {
+                const response = await fetch(`/api/parties/${codePartie}`, {
                     method: "DELETE",
                     credentials: "include",
                 });
@@ -324,7 +324,7 @@ function App() {
             }
 
             try {
-                const compteResponse = await fetch("http://localhost:3000/api/me", {
+                const compteResponse = await fetch("/api/me", {
                     credentials: "include",
                     cache: "no-store",
                 });
@@ -363,7 +363,7 @@ function App() {
             return;
         }
         if (page === "attente" && codePartie) {
-            await fetch(`http://localhost:3000/api/parties/${codePartie}`, {
+            await fetch(`/api/parties/${codePartie}`, {
                 method: "DELETE",
                 credentials: "include",
             });
@@ -398,7 +398,7 @@ function App() {
             socketRef.current?.emit("partie:quitter_observation", { code: codePartie });
         }
         if (compte) {
-            await fetch("http://localhost:3000/api/auth/logout", {
+            await fetch("/api/auth/logout", {
                 method: "POST",
                 credentials: "include",
             });

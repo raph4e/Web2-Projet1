@@ -1,6 +1,6 @@
 function Connexion({ _onConnexion, onContinuerInvite }) {
     const seConnecterAvecGithub = () => {
-        window.location.href = "http://localhost:3000/api/auth/github";
+        window.location.href = "/api/auth/github";
     };
 
     return (

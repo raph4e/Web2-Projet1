@@ -14,7 +14,7 @@ function HistoriqueParties({ joueur }) {
 
             try {
                 const response = await fetch(
-                    `http://localhost:3000/api/joueurs/${joueur.id}/parties`,
+                    `/api/joueurs/${joueur.id}/parties`,
                     { signal: controller.signal },
                 );
                 const resultat = await response.json();

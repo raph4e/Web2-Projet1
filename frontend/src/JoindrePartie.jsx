@@ -4,7 +4,7 @@ function JoindrePartie({ onRejoint }) {
     const joindrePartie = async (event) => {
         event.preventDefault();
         const code = event.currentTarget.codePartie.value.trim().toUpperCase();
-        const response = await fetch(`http://localhost:3000/api/parties/${code}/rejoindre`, {
+        const response = await fetch(`/api/parties/${code}/rejoindre`, {
             method: "POST",
             credentials: "include",
         });
