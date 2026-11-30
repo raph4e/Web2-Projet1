@@ -20,6 +20,20 @@ export async function updateGameFEN(gameId, FEN, playerId) {
     return resultat.rowCount > 0;
 }
 
+// Met à jour la pendule (temps restant des deux joueurs + horodatage du dernier coup) d'une partie en cours.
+export async function updateGameClock(gameId, tempsBlancMs, tempsNoirMs, dernierCoupAt) {
+    const resultat = await db.query(
+        `UPDATE parties
+         SET temps_blanc_ms = $1,
+             temps_noir_ms = $2,
+             dernier_coup_at = $3
+         WHERE id = $4
+           AND statut = 'en_cours'`,
+        [Math.max(0, Math.round(tempsBlancMs)), Math.max(0, Math.round(tempsNoirMs)), dernierCoupAt, gameId],
+    );
+    return resultat.rowCount > 0;
+}
+
 // Crée une nouvelle partie pour le joueur. Retourne le code, ou null s'il est déjà dans une partie.
 export async function createGame(playerId, FEN) {
     const { rows } = await db.query(
@@ -57,6 +71,9 @@ export async function findGame(code) {
       parties.resultat,
       parties.joueur_blanc_id,
       parties.joueur_noir_id,
+      parties.temps_blanc_ms,
+      parties.temps_noir_ms,
+      parties.dernier_coup_at,
       blanc.login AS joueur_blanc_login,
       blanc.elo AS joueur_blanc_elo,
       noir.login AS joueur_noir_login,
@@ -194,6 +211,9 @@ async function loadGame(code, playerId) {
     const { rows } = await db.query(
         `SELECT parties.id,
                 parties.statut,
+                parties.temps_blanc_ms,
+                parties.temps_noir_ms,
+                parties.dernier_coup_at,
                 -- CASE ... THEN 1 ELSE 0 : PostgreSQL renverrait sinon true/false au lieu de 1/0
                 CASE WHEN parties.joueur_blanc_id = $1 THEN 1 ELSE 0 END AS joueur_est_blanc,
                 coups."FEN" AS "FEN",
@@ -248,9 +268,11 @@ export async function joinGame(code, playerId) {
     // Le joueur est déjà dans cette partie en cours : on la recharge simplement
     if (currentGame) return loadGame(code, playerId);
 
+    // La pendule ne démarre pas à l'entrée du 2e joueur : dernier_coup_at reste NULL jusqu'au 1er coup des Blancs
     const miseAJour = await db.query(
         `UPDATE parties
-         SET joueur_noir_id = $1, statut = 'en_cours'
+         SET joueur_noir_id = $1,
+             statut = 'en_cours'
          WHERE code = $2
            AND statut = 'en_attente'
            AND joueur_blanc_id != $1
@@ -277,6 +299,9 @@ export async function findActiveGames() {
       parties.statut,
       parties.joueur_blanc_id,
       parties.joueur_noir_id,
+      parties.temps_blanc_ms,
+      parties.temps_noir_ms,
+      parties.dernier_coup_at,
       blanc.login AS joueur_blanc_login,
       noir.login AS joueur_noir_login,
       dernier_coup."FEN" AS "FEN"

@@ -5,7 +5,7 @@ import { io as createSocketClient } from 'socket.io-client';
 import { initSocket } from '../socket.js';
 import { COOKIE_NAME, signSession } from '../session.js';
 import { findOrCreateAccount } from '../repository/joueurs.js';
-import { createGame, findGame, joinGame } from '../repository/parties.js';
+import { createGame, findGame, joinGame, updateGameClock } from '../repository/parties.js';
 import db from '../db.js';
 
 // Vide la base en mémoire avant chaque test pour éviter qu'il dépende des données d'un autre test.
@@ -207,4 +207,60 @@ test('un joueur qui se déconnecte est annoncé hors ligne à son adversaire', a
   const etatApresReconnexion = attendreEvenement(socketBlancReconnecte, 'partie:etat');
   socketBlancReconnecte.emit('partie:rejoindre', { code });
   await Promise.all([reconnexionConfirmee, etatApresReconnexion]);
+});
+
+// Vérifie que le serveur déduit le temps écoulé du joueur actif lors d'un coup valide.
+test('coup:joue deduit le temps ecoule cote serveur', async (t) => {
+  const blanc = await findOrCreateAccount({ githubId: 29, login: 'blanc', name: null, avatarUrl: null });
+  const noir = await findOrCreateAccount({ githubId: 30, login: 'noir', name: null, avatarUrl: null });
+  const code = await createGame(blanc.id);
+  const partieEnCours = await joinGame(code, noir.id);
+
+  // Fixe dernier_coup_at 2 secondes dans le passé pour obtenir une déduction mesurable.
+  await updateGameClock(partieEnCours.id, 300000, 300000, Date.now() - 2000);
+
+  const { connecter } = await demarrerServeurSocket(t, code);
+  const socketBlanc = await connecter(blanc.id);
+
+  const etatInitial = attendreEvenement(socketBlanc, 'partie:etat');
+  socketBlanc.emit('partie:rejoindre', { code });
+  await etatInitial;
+
+  const etatApresCoup = attendreEvenement(socketBlanc, 'partie:etat');
+  socketBlanc.emit('coup:joue', { code, from: 'e2', to: 'e4' });
+  const etat = await etatApresCoup;
+  const partieMiseAJour = await findGame(code);
+
+  assert.ok(etat.tempsBlancMs < 300000);
+  assert.ok(partieMiseAJour.temps_blanc_ms < 300000);
+  assert.equal(partieMiseAJour.temps_noir_ms, 300000);
+});
+
+// Vérifie que le serveur rejette un coup et termine la partie si le joueur a épuisé sa pendule.
+test('coup:joue refuse le coup et termine la partie si le temps est epuise', async (t) => {
+  const blanc = await findOrCreateAccount({ githubId: 31, login: 'blanc', name: null, avatarUrl: null });
+  const noir = await findOrCreateAccount({ githubId: 32, login: 'noir', name: null, avatarUrl: null });
+  const code = await createGame(blanc.id);
+  const partieEnCours = await joinGame(code, noir.id);
+
+  await updateGameClock(partieEnCours.id, 0, 300000, Date.now() - 1000);
+
+  const { connecter } = await demarrerServeurSocket(t, code);
+  const socketBlanc = await connecter(blanc.id);
+
+  const etatInitial = attendreEvenement(socketBlanc, 'partie:etat');
+  socketBlanc.emit('partie:rejoindre', { code });
+  await etatInitial;
+
+  const erreurRecue = attendreEvenement(socketBlanc, 'coup:erreur');
+  const finPartieRecue = attendreEvenement(socketBlanc, 'partie:terminee');
+  socketBlanc.emit('coup:joue', { code, from: 'e2', to: 'e4' });
+
+  const [erreur, finPartie] = await Promise.all([erreurRecue, finPartieRecue]);
+  const partieApresExpiration = await findGame(code);
+
+  assert.equal(erreur.message, 'Temps écoulé.');
+  assert.equal(finPartie.raison, 'temps_ecoule');
+  assert.equal(finPartie.scoreBlanc, 0);
+  assert.equal(partieApresExpiration.statut, 'terminee');
 });

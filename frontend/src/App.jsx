@@ -109,6 +109,9 @@ function App() {
                 whiteOnline: partie.whiteOnline,
                 blackOnline: partie.blackOnline,
                 reconnexionEnCours: partie.reconnexionEnCours ?? null,
+                tempsBlancMs: partie.tempsBlancMs ?? partie.temps_blanc_ms ?? 300_000,
+                tempsNoirMs: partie.tempsNoirMs ?? partie.temps_noir_ms ?? 300_000,
+                dernierCoupAt: partie.dernierCoupAt ?? partie.dernier_coup_at ?? null,
             };
 
             const moi = Number(compte?.id);
@@ -520,6 +523,10 @@ function App() {
                             joueurBlancLogin={partie?.joueur_blanc_login}
                             joueurNoirLogin={partie?.joueur_noir_login}
                             reconnexionEnCours={partie?.reconnexionEnCours}
+                            tempsBlancMs={partie?.tempsBlancMs}
+                            tempsNoirMs={partie?.tempsNoirMs}
+                            dernierCoupAt={partie?.dernierCoupAt}
+                            partieStatut={partie?.statut}
                             estSpectateur={estSpectateur}
                             nbSpectateurs={nbSpectateurs}
                             onPartieTerminee={actualiserCompte}
@@ -590,6 +597,10 @@ function App() {
                             joueurBlancLogin={partie?.joueur_blanc_login}
                             joueurNoirLogin={partie?.joueur_noir_login}
                             reconnexionEnCours={partie?.reconnexionEnCours}
+                            tempsBlancMs={partie?.tempsBlancMs}
+                            tempsNoirMs={partie?.tempsNoirMs}
+                            dernierCoupAt={partie?.dernierCoupAt}
+                            partieStatut={partie?.statut}
                             estSpectateur={true}
                             nbSpectateurs={nbSpectateurs}
                         />

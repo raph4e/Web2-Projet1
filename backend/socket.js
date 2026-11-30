@@ -1,8 +1,10 @@
 import { Server } from "socket.io";
 import { Chess } from "chess.js";
 import { currentAccount } from "./auth.js";
-import { findGame, updateGameFEN, leaveGame, updatePlayersElo } from "./repository/parties.js";
+import { findGame, updateGameFEN, updateGameClock, leaveGame, updatePlayersElo } from "./repository/parties.js";
 import { scoreBlancDepuisFen } from "./repository/outils.js";
+
+const TEMPS_INITIAL_MS = 300_000; // 5 minutes par joueur
 
 export function initSocket(server) {
 
@@ -24,6 +26,106 @@ export function initSocket(server) {
     // Stocke { timer, expiresAt, login, playerId, roomCode } pour connaître l'heure exacte d'expiration
     const reconnexionTimers = new Map();
     const DELAI_RECONNEXION_MS = 60_000;
+
+    // Stocke le timeout de pendule actif par code de partie (clé : roomCode en majuscules)
+    const penduleTimers = new Map();
+
+    function annulerTimerPendule(roomCode) {
+        const key = String(roomCode).toUpperCase();
+        const timer = penduleTimers.get(key);
+        if (timer) {
+            clearTimeout(timer);
+            penduleTimers.delete(key);
+        }
+    }
+
+    // Calcule les temps restants réels des deux joueurs à l'instant `now`
+    function getTempsActuels(game, now = Date.now()) {
+        let tempsBlancMs = Number(game.temps_blanc_ms ?? TEMPS_INITIAL_MS);
+        let tempsNoirMs = Number(game.temps_noir_ms ?? TEMPS_INITIAL_MS);
+        const dernierCoupAt = game.dernier_coup_at ? Number(game.dernier_coup_at) : null;
+        const fenTurn = game.FEN?.split(" ")[1] ?? "w";
+
+        // Tant que dernier_coup_at est null, la pendule n'a pas encore démarré (attente du 1er coup des Blancs)
+        if (game.statut === "en_cours" && dernierCoupAt) {
+            const ecouleMs = Math.max(0, now - dernierCoupAt);
+            if (fenTurn === "w") {
+                tempsBlancMs = Math.max(0, tempsBlancMs - ecouleMs);
+            } else {
+                tempsNoirMs = Math.max(0, tempsNoirMs - ecouleMs);
+            }
+        }
+
+        return {
+            tempsBlancMs,
+            tempsNoirMs,
+            dernierCoupAt,
+            tour: fenTurn,
+        };
+    }
+
+    // Déclenche la défaite au temps si le joueur actif épuise sa pendule
+    async function traiterExpirationPendule(roomCode, couleurPerdante) {
+        annulerTimerPendule(roomCode);
+        try {
+            const currentGame = await findGame(roomCode);
+            if (!currentGame || currentGame.statut !== "en_cours" || !currentGame.dernier_coup_at) return;
+
+            const { tempsBlancMs, tempsNoirMs } = getTempsActuels(currentGame);
+            const estBlancPerdant = couleurPerdante === "w";
+            if (estBlancPerdant && tempsBlancMs > 0) return;
+            if (!estBlancPerdant && tempsNoirMs > 0) return;
+
+            await updateGameClock(
+                currentGame.id,
+                estBlancPerdant ? 0 : tempsBlancMs,
+                estBlancPerdant ? tempsNoirMs : 0,
+                Date.now(),
+            );
+
+            // scoreBlanc = 0 si les blancs perdent au temps, 1 si les noirs perdent au temps
+            const scoreBlanc = estBlancPerdant ? 0 : 1;
+            const referenceId = estBlancPerdant ? currentGame.joueur_blanc_id : currentGame.joueur_noir_id;
+            const terminee = await updatePlayersElo(roomCode, referenceId, scoreBlanc);
+
+            if (terminee) {
+                annulerTimerReconnexion(roomCode, currentGame.joueur_blanc_id);
+                annulerTimerReconnexion(roomCode, currentGame.joueur_noir_id);
+                io.to(roomCode).emit("partie:terminee", {
+                    code: roomCode,
+                    scoreBlanc,
+                    raison: "temps_ecoule",
+                });
+                const state = await getGameState(roomCode, io);
+                if (state) io.to(roomCode).emit("partie:etat", state);
+            }
+        } catch (err) {
+            console.error("Erreur expiration pendule:", err);
+        }
+    }
+
+    // Planifie le timer serveur correspondant au temps restant du joueur dont c'est le tour
+    function planifierTimerPendule(roomCode, game) {
+        const key = String(roomCode).toUpperCase();
+        annulerTimerPendule(key);
+
+        // Ne démarre le timer qu'une fois la pendule lancée (après le 1er coup des Blancs)
+        if (!game || game.statut !== "en_cours" || !game.dernier_coup_at) return;
+
+        const { tempsBlancMs, tempsNoirMs, tour } = getTempsActuels(game);
+        const restantMs = tour === "w" ? tempsBlancMs : tempsNoirMs;
+
+        if (restantMs <= 0) {
+            traiterExpirationPendule(key, tour);
+            return;
+        }
+
+        const timer = setTimeout(() => {
+            traiterExpirationPendule(key, tour);
+        }, restantMs);
+
+        penduleTimers.set(key, timer);
+    }
 
     // Retourne le décompte actif pour une partie (null s'il n'y en a pas)
     function getReconnexionActive(roomCode, game) {
@@ -81,6 +183,8 @@ export function initSocket(server) {
         const reconnexionEnCours =
             game.statut === "en_cours" ? getReconnexionActive(roomCode, game) : null;
 
+        const pendule = getTempsActuels(game);
+
         return {
             id: game.id,
             code: game.code,
@@ -94,6 +198,10 @@ export function initSocket(server) {
             blackOnline,
             nbSpectateurs,
             reconnexionEnCours,
+            tempsBlancMs: pendule.tempsBlancMs,
+            tempsNoirMs: pendule.tempsNoirMs,
+            dernierCoupAt: pendule.dernierCoupAt,
+            tour: pendule.tour,
         };
     }
 
@@ -155,6 +263,7 @@ export function initSocket(server) {
 
                 const left = await leaveGame(roomCode, playerId);
                 if (left) {
+                    annulerTimerPendule(roomCode);
                     io.to(roomCode).emit("partie:quitte", {
                         code: roomCode,
                         message: `${account.login} ne s'est pas reconnecté dans les 60 secondes.`,
@@ -217,6 +326,12 @@ export function initSocket(server) {
                 return;
             }
 
+            // La pendule ne démarre pas à la connexion/rejointe : elle attend le 1er coup des Blancs.
+            // Si dernier_coup_at est déjà défini (partie déjà entamée), on replanifie le timer actif.
+            if (game.statut === "en_cours" && game.dernier_coup_at) {
+                planifierTimerPendule(roomCode, game);
+            }
+
             // Récupère directement l'état complet avec la présence en ligne et le délai actif
             const state = await getGameState(roomCode, io);
             if (!state) {
@@ -238,7 +353,8 @@ export function initSocket(server) {
                     return;
                 }
                 // Vérifier que la partie existe bel et bien
-                const game = await findGame(code.toUpperCase());
+                const roomCode = String(code).toUpperCase();
+                const game = await findGame(roomCode);
                 if (!game) {
                     socket.emit("coup:erreur", { message: "Partie introuvable." });
                     return;
@@ -269,6 +385,40 @@ export function initSocket(server) {
                     return;
                 }
 
+                // Vérifie le temps restant du joueur actif côté serveur avant d'accepter le coup
+                const now = Date.now();
+                let tempsBlancMs = Number(game.temps_blanc_ms ?? TEMPS_INITIAL_MS);
+                let tempsNoirMs = Number(game.temps_noir_ms ?? TEMPS_INITIAL_MS);
+                if (game.dernier_coup_at) {
+                    const ecouleMs = Math.max(0, now - Number(game.dernier_coup_at));
+                    if (couleurJoueur === "w") {
+                        tempsBlancMs = Math.max(0, tempsBlancMs - ecouleMs);
+                    } else {
+                        tempsNoirMs = Math.max(0, tempsNoirMs - ecouleMs);
+                    }
+                }
+
+                const tempsJoueurRestant = couleurJoueur === "w" ? tempsBlancMs : tempsNoirMs;
+                if (tempsJoueurRestant <= 0) {
+                    await updateGameClock(game.id, tempsBlancMs, tempsNoirMs, now);
+                    annulerTimerPendule(roomCode);
+                    const scoreBlanc = couleurJoueur === "w" ? 0 : 1;
+                    const terminee = await updatePlayersElo(roomCode, account.id, scoreBlanc);
+                    if (terminee) {
+                        annulerTimerReconnexion(roomCode, joueurBlancId);
+                        annulerTimerReconnexion(roomCode, joueurNoirId);
+                        io.to(roomCode).emit("partie:terminee", {
+                            code: roomCode,
+                            scoreBlanc,
+                            raison: "temps_ecoule",
+                        });
+                    }
+                    const state = await getGameState(roomCode, io);
+                    if (state) io.to(roomCode).emit("partie:etat", state);
+                    socket.emit("coup:erreur", { message: "Temps écoulé." });
+                    return;
+                }
+
                 const pieceSource = chess.get(from);
                 if (!pieceSource || pieceSource.color !== couleurJoueur) {
                     socket.emit("coup:erreur", { message: "Tu ne peux pas déplacer cette pièce." });
@@ -283,15 +433,17 @@ export function initSocket(server) {
 
                 const nouveauFen = chess.fen();
 
-                // Enregistrer dans la DB
+                // Enregistrer dans la DB (position + pendule mise à jour)
                 const updated = await updateGameFEN(game.id, nouveauFen, account.id);
                 if (!updated) {
                     socket.emit("coup:erreur", { message: "Partie inaccessible ou ce n'est pas ton tour." });
                     return;
                 }
 
+                // Démarre ou actualise l'horodatage de la pendule à partir du coup enregistré
+                await updateGameClock(game.id, tempsBlancMs, tempsNoirMs, now);
+
                 // Diffuser le coup (les rooms sont nommées avec le code en majuscules)
-                const roomCode = String(code).toUpperCase();
                 io.to(roomCode).emit("coup:annonce", {
                     code: roomCode,
                     joueurId: account.id,
@@ -305,15 +457,21 @@ export function initSocket(server) {
                 // Fin de partie : c'est le serveur qui calcule le résultat, à partir de SA position
                 const scoreBlanc = scoreBlancDepuisFen(nouveauFen);
                 if (scoreBlanc !== null) {
+                    annulerTimerPendule(roomCode);
                     const terminee = await updatePlayersElo(roomCode, account.id, scoreBlanc);
                     if (terminee) {
                         annulerTimerReconnexion(roomCode, joueurBlancId);
                         annulerTimerReconnexion(roomCode, joueurNoirId);
                         io.to(roomCode).emit("partie:terminee", { code: roomCode, scoreBlanc });
                     }
+                } else {
+                    const updatedGame = await findGame(roomCode);
+                    if (updatedGame?.statut === "en_cours") {
+                        planifierTimerPendule(roomCode, updatedGame);
+                    }
                 }
 
-                // Diffuse l'état actualisé (position + présence) à toute la room
+                // Diffuse l'état actualisé (position + présence + pendule) à toute la room
                 const state = await getGameState(roomCode, io);
                 if (state) io.to(roomCode).emit("partie:etat", state);
             } catch (err) {
@@ -334,6 +492,7 @@ export function initSocket(server) {
                 }
                 // enlever le timeKey lorsque la partie est abandonner
                 annulerTimerReconnexion(roomCode, account.id);
+                annulerTimerPendule(roomCode);
 
                 // 2. Quitter la partie (refusé si le joueur ne fait pas partie de cette partie)
                 const left = await leaveGame(roomCode, account.id);
