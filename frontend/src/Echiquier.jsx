@@ -25,6 +25,14 @@ function calculerSecondesRestantes(expiresAt) {
     return Math.max(0, Math.ceil((Number(expiresAt) - Date.now()) / 1000));
 }
 
+// Formate un temps en millisecondes sous forme MM:SS pour l'affichage de la pendule
+function formaterChrono(ms) {
+    const totalSecondes = Math.max(0, Math.ceil(Number(ms ?? 0) / 1000));
+    const minutes = Math.floor(totalSecondes / 60);
+    const secondes = totalSecondes % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(secondes).padStart(2, "0")}`;
+}
+
 function Echiquier({
     socket,
     positionInitiale,
@@ -41,6 +49,10 @@ function Echiquier({
     whiteOnline,
     blackOnline,
     reconnexionEnCours,
+    tempsBlancMs = 300_000,
+    tempsNoirMs = 300_000,
+    dernierCoupAt = null,
+    partieStatut = "en_cours",
     estSpectateur = false,
     nbSpectateurs = 0,
     onPartieTerminee,
@@ -48,6 +60,12 @@ function Echiquier({
     const [nombrePoints, setNombrePoints] = useState(1);
     const [game, setGame] = useState(() => new Chess(positionInitiale));
     const [attenteReconnexion, setAttenteReconnexion] = useState(null);
+    const [pendule, setPendule] = useState(() => ({
+        blancMs: Number(tempsBlancMs ?? 300_000),
+        noirMs: Number(tempsNoirMs ?? 300_000),
+    }));
+    // Mémorise l'instant de réception des valeurs déjà ajustées par le serveur pour éviter de soustraire deux fois le temps écoulé depuis dernierCoupAt
+    const dernierSyncAtRef = useRef(Date.now());
 
     // Logique pour permettre seulement au joueur à qui est le tour de bouger les pièces.
     // monJoueurId sert seulement à l'affichage : il n'est jamais envoyé au serveur.
@@ -65,6 +83,40 @@ function Echiquier({
     useEffect(() => {
         setGame(new Chess(positionInitiale));
     }, [positionInitiale]);
+
+    // Resynchronise l'affichage de la pendule à partir des valeurs autoritaires du serveur (déjà calculées côté serveur)
+    useEffect(() => {
+        const baseBlanc = Math.max(0, Number(tempsBlancMs ?? 300_000));
+        const baseNoir = Math.max(0, Number(tempsNoirMs ?? 300_000));
+
+        dernierSyncAtRef.current = Date.now();
+        setPendule({
+            blancMs: baseBlanc,
+            noirMs: baseNoir,
+        });
+    }, [tempsBlancMs, tempsNoirMs, dernierCoupAt, partieStatut, partieQuittee, game]);
+
+    // Défilement visuel uniquement : ne démarre que lorsque dernierCoupAt est défini (après le 1er coup des Blancs)
+    // et ne décide jamais de la fin de partie côté client
+    useEffect(() => {
+        const partieActive = !partieQuittee && !game.isGameOver() && partieStatut === "en_cours";
+        if (!partieActive || !dernierCoupAt) return undefined;
+
+        const baseBlanc = Math.max(0, Number(tempsBlancMs ?? 300_000));
+        const baseNoir = Math.max(0, Number(tempsNoirMs ?? 300_000));
+        const tourActif = game.turn();
+        const originSync = dernierSyncAtRef.current;
+
+        const intervalle = setInterval(() => {
+            const ecouleDepuisSync = Math.max(0, Date.now() - originSync);
+            setPendule({
+                blancMs: tourActif === "w" ? Math.max(0, baseBlanc - ecouleDepuisSync) : baseBlanc,
+                noirMs: tourActif === "b" ? Math.max(0, baseNoir - ecouleDepuisSync) : baseNoir,
+            });
+        }, 250);
+
+        return () => clearInterval(intervalle);
+    }, [tempsBlancMs, tempsNoirMs, dernierCoupAt, partieStatut, partieQuittee, game]);
 
     // Synchronise le décompte actif reçu via l'état de la partie (utile au rafraîchissement)
     useEffect(() => {
@@ -254,6 +306,8 @@ function Echiquier({
             : `En attente de l’adversaire${".".repeat(nombrePoints)}`;
     };
 
+    const tourActif = game.turn();
+
     return (
         <div className="hero-body p-0">
             <div className="container pt-4 has-text-centered">
@@ -299,6 +353,17 @@ function Echiquier({
                         </p>
                     )}
                 </div>
+
+                {/* --- PENDULE (AFFICHAGE DU TEMPS RESTANT) --- */}
+                <div className="is-flex is-justify-content-center is-flex-wrap-wrap mb-4" style={{ gap: "1rem" }}>
+                    <span className={`tag is-medium ${tourActif === "w" ? "is-info" : "is-dark has-text-white"}`}>
+                        Blancs ({joueurBlancLogin || "Blancs"}) : <strong className="ml-1">{formaterChrono(pendule.blancMs)}</strong>
+                    </span>
+                    <span className={`tag is-medium ${tourActif === "b" ? "is-info" : "is-dark has-text-white"}`}>
+                        Noirs ({joueurNoirLogin || "Noirs"}) : <strong className="ml-1">{formaterChrono(pendule.noirMs)}</strong>
+                    </span>
+                </div>
+
                 {/* --- MESSAGE DE FIN DE PARTIE SI NÉCESSAIRE --- */}
                 {(partieQuittee || game.isGameOver()) && (
                     <p className="has-text-white mb-4">
