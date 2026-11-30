@@ -93,15 +93,15 @@ export async function findGame(code) {
   return rows[0];
 }
 
-// Marque la partie comme quittée et enregistre le nom du joueur sortant.
+// Marque la partie comme terminée et met à jour l'Elo des joueurs si la partie était en cours.
 // Tout se fait dans une transaction : si la mise à jour de l'Elo échoue, la partie
-// n'est pas marquée comme quittée non plus.
+// n'est pas marquée comme terminée non plus.
 export function leaveGame(code, playerId) {
     return withTransaction(async (client) => {
         // On récupère aussi le login du joueur qui quitte (jointure "moi") pour l'écrire
-        // dans resultat juste après.
+        // dans resultat si la partie n'a pas encore d'adversaire.
         const { rows } = await client.query(
-            `SELECT parties.statut, parties.joueur_blanc_id, parties.joueur_noir_id,
+            `SELECT parties.id, parties.statut, parties.joueur_blanc_id, parties.joueur_noir_id,
                     moi.login AS login_sortant
              FROM parties
              JOIN joueurs AS moi ON moi.id = $2
@@ -115,7 +115,8 @@ export function leaveGame(code, playerId) {
 
         const miseAJour = await client.query(
             `UPDATE parties
-             SET statut = 'quitte',
+             SET statut = 'terminee',
+                 date_fin = CURRENT_TIMESTAMP,
                  resultat = $3
              WHERE code = $2
                AND statut IN ('en_attente', 'en_cours')
@@ -127,8 +128,13 @@ export function leaveGame(code, playerId) {
         const hasOpponent = game.joueur_blanc_id && game.joueur_noir_id;
         if (game.statut !== "en_cours" || !hasOpponent) return true;
 
-        // Le joueur qui quitte perd la partie
+        // Le joueur qui quitte perd la partie ; le gagnant est enregistré dans resultat
         const scoreBlanc = playerId === game.joueur_blanc_id ? 0 : 1;
+        const gagnantId = scoreBlanc === 1 ? game.joueur_blanc_id : game.joueur_noir_id;
+        const gagnant = await client.query("SELECT login FROM joueurs WHERE id = $1", [gagnantId]);
+        const resultatGagnant = gagnant.rows[0]?.login ?? null;
+        await client.query("UPDATE parties SET resultat = $1 WHERE id = $2", [resultatGagnant, game.id]);
+
         await applyPlayersElo(client, game.joueur_blanc_id, game.joueur_noir_id, scoreBlanc);
         return true;
     });
