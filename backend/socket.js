@@ -4,45 +4,6 @@ import { currentAccount } from "./auth.js";
 import { findGame, updateGameFEN, leaveGame, updatePlayersElo } from "./repository/parties.js";
 import { scoreBlancDepuisFen } from "./repository/outils.js";
 
-/* Calcule l'etat de la partie + presense en ligne des joueurs  */
-
-async function getGameState(code, ioInstance) {
-    const roomCode = String(code).toUpperCase();
-    const game = await findGame(code.toUpperCase());
-    if (!game) {
-        return null;
-    }
-
-    const sockets = await ioInstance.in(code).fetchSockets();
-    let whiteOnline = false;
-    let blackOnline = false;
-    let nbSpectateurs = 0;
-
-    for (const s of sockets) {
-        // L'identité vient du cookie de session (socket.data.account), jamais du client
-        const playerId = Number(s.data.account?.id);
-        const isWhite = Boolean(playerId) && playerId === Number(game.joueur_blanc_id);
-        const isBlack = Boolean(playerId) && playerId === Number(game.joueur_noir_id);
-
-        if (isWhite) whiteOnline = true;
-        if (isBlack) blackOnline = true;
-        if (!isWhite && !isBlack) nbSpectateurs++;
-    }
-    return {
-        id: game.id,
-        code: game.code,
-        statut: game.statut,
-        FEN: game.FEN ?? "start",
-        joueur_blanc_id: game.joueur_blanc_id,
-        joueur_noir_id: game.joueur_noir_id,
-        joueur_blanc_login: game.joueur_blanc_login,
-        joueur_noir_login: game.joueur_noir_login,
-        whiteOnline,
-        blackOnline,
-        nbSpectateurs,
-    };
-}
-
 export function initSocket(server) {
 
     if (!server) {
@@ -60,8 +21,162 @@ export function initSocket(server) {
         },
     });
 
+    // Stocke { timer, expiresAt, login, playerId, roomCode } pour connaître l'heure exacte d'expiration
     const reconnexionTimers = new Map();
     const DELAI_RECONNEXION_MS = 60_000;
+
+    // Retourne le décompte actif pour une partie (null s'il n'y en a pas)
+    function getReconnexionActive(roomCode, game) {
+        const prefix = `${roomCode}:`;
+        const now = Date.now();
+
+        for (const [key, entry] of reconnexionTimers.entries()) {
+            if (!key.startsWith(prefix)) continue;
+
+            const remainingMs = entry.expiresAt - now;
+            if (remainingMs <= 0) {
+                reconnexionTimers.delete(key);
+                continue;
+            }
+
+            const estBlanc = Number(entry.playerId) === Number(game.joueur_blanc_id);
+            const estNoir = Number(entry.playerId) === Number(game.joueur_noir_id);
+            if (!estBlanc && !estNoir) continue;
+
+            return {
+                playerId: Number(entry.playerId),
+                login: entry.login,
+                expiresAt: entry.expiresAt,
+                delaiSecondes: Math.max(1, Math.ceil(remainingMs / 1000)),
+            };
+        }
+
+        return null;
+    }
+
+    /* Calcule l'etat de la partie + presense en ligne des joueurs + reconnexion en cours */
+    async function getGameState(code, ioInstance) {
+        const roomCode = String(code).toUpperCase();
+        const game = await findGame(roomCode);
+        if (!game) {
+            return null;
+        }
+
+        const sockets = await ioInstance.in(roomCode).fetchSockets();
+        let whiteOnline = false;
+        let blackOnline = false;
+        let nbSpectateurs = 0;
+
+        for (const s of sockets) {
+            // L'identité vient du cookie de session (socket.data.account), jamais du client
+            const playerId = Number(s.data.account?.id);
+            const isWhite = Boolean(playerId) && playerId === Number(game.joueur_blanc_id);
+            const isBlack = Boolean(playerId) && playerId === Number(game.joueur_noir_id);
+
+            if (isWhite) whiteOnline = true;
+            if (isBlack) blackOnline = true;
+            if (!isWhite && !isBlack) nbSpectateurs++;
+        }
+
+        const reconnexionEnCours =
+            game.statut === "en_cours" ? getReconnexionActive(roomCode, game) : null;
+
+        return {
+            id: game.id,
+            code: game.code,
+            statut: game.statut,
+            FEN: game.FEN ?? "start",
+            joueur_blanc_id: game.joueur_blanc_id,
+            joueur_noir_id: game.joueur_noir_id,
+            joueur_blanc_login: game.joueur_blanc_login,
+            joueur_noir_login: game.joueur_noir_login,
+            whiteOnline,
+            blackOnline,
+            nbSpectateurs,
+            reconnexionEnCours,
+        };
+    }
+
+    function annulerTimerReconnexion(roomCode, playerId) {
+        const timerKey = `${roomCode}:${Number(playerId)}`;
+        const existing = reconnexionTimers.get(timerKey);
+        if (existing) {
+            clearTimeout(existing.timer);
+            reconnexionTimers.delete(timerKey);
+            return true;
+        }
+        return false;
+    }
+
+    // Planifie le délai de 60 s avec un timestamp d'expiration côté serveur
+    async function planifierDelaiReconnexion(roomCode, account) {
+        const game = await findGame(roomCode);
+        if (!game || game.statut !== "en_cours") return;
+
+        const playerId = Number(account.id);
+        const estJoueur =
+            playerId === Number(game.joueur_blanc_id) ||
+            playerId === Number(game.joueur_noir_id);
+        if (!estJoueur) return;
+
+        // Évite de démarrer un timer si un autre socket du même joueur est déjà présent dans la room
+        const socketsActifs = await io.in(roomCode).fetchSockets();
+        const dejaConnecteAilleurs = socketsActifs.some(
+            (s) => Number(s.data.account?.id) === playerId
+        );
+        if (dejaConnecteAilleurs) return;
+
+        annulerTimerReconnexion(roomCode, playerId);
+
+        const expiresAt = Date.now() + DELAI_RECONNEXION_MS;
+        const timerKey = `${roomCode}:${playerId}`;
+
+        // ajout du timer lorsqu'en attente
+        io.to(roomCode).emit("partie:reconnexion_attente", {
+            code: roomCode,
+            playerId,
+            login: account.login,
+            expiresAt,
+            delaiSecondes: Math.ceil(DELAI_RECONNEXION_MS / 1000),
+        });
+
+        const timer = setTimeout(async () => {
+            reconnexionTimers.delete(timerKey);
+            try {
+                const currentGame = await findGame(roomCode);
+                if (!currentGame || currentGame.statut !== "en_cours") return;
+
+                // Si le joueur ne s'est toujours pas reconnecté dans la room
+                const sockets = await io.in(roomCode).fetchSockets();
+                const estToujoursLa = sockets.some(
+                    (s) => Number(s.data.account?.id) === playerId
+                );
+                if (estToujoursLa) return;
+
+                const left = await leaveGame(roomCode, playerId);
+                if (left) {
+                    io.to(roomCode).emit("partie:quitte", {
+                        code: roomCode,
+                        message: `${account.login} ne s'est pas reconnecté dans les 60 secondes.`,
+                    });
+                    const state = await getGameState(roomCode, io);
+                    if (state) {
+                        io.to(roomCode).emit("partie:etat", state);
+                    }
+                }
+            } catch (err) {
+                console.error("Erreur expiration 60s reconnexion:", err);
+            }
+        }, DELAI_RECONNEXION_MS);
+
+        reconnexionTimers.set(timerKey, {
+            timer,
+            expiresAt,
+            login: account.login,
+            playerId,
+            roomCode,
+        });
+    }
 
     // Le portier : lit le cookie de session une seule fois, à l'ouverture de la connexion.
     // Pas de compte = spectateur (account = null) : il peut regarder, mais pas jouer.
@@ -83,13 +198,12 @@ export function initSocket(server) {
 
             socket.join(roomCode);
             socket.data.code = roomCode;
-            //ajout  60 s
+
+            // ajout 60 s : annule le délai si le joueur revient dans la partie
             const playerId = Number(socket.data.account?.id);
             if (playerId) {
-                const timerKey = `${roomCode}:${playerId}`;
-                if (reconnexionTimers.has(timerKey)) {
-                    clearTimeout(reconnexionTimers.get(timerKey));
-                    reconnexionTimers.delete(timerKey);
+                const annule = annulerTimerReconnexion(roomCode, playerId);
+                if (annule) {
                     io.to(roomCode).emit("partie:reconnexion_ok", {
                         code: roomCode,
                         playerId,
@@ -103,7 +217,7 @@ export function initSocket(server) {
                 return;
             }
 
-            // Récupère directement l'état complet avec la présence en ligne
+            // Récupère directement l'état complet avec la présence en ligne et le délai actif
             const state = await getGameState(roomCode, io);
             if (!state) {
                 socket.emit("partie:erreur", { message: "Partie introuvable." });
@@ -193,6 +307,8 @@ export function initSocket(server) {
                 if (scoreBlanc !== null) {
                     const terminee = await updatePlayersElo(roomCode, account.id, scoreBlanc);
                     if (terminee) {
+                        annulerTimerReconnexion(roomCode, joueurBlancId);
+                        annulerTimerReconnexion(roomCode, joueurNoirId);
                         io.to(roomCode).emit("partie:terminee", { code: roomCode, scoreBlanc });
                     }
                 }
@@ -216,12 +332,8 @@ export function initSocket(server) {
                     socket.emit("partie:erreur", { message: "Les spectateurs ne peuvent pas abandonner." });
                     return;
                 }
-                // enlever le timeKey lorsque la partie est abandonner         
-                const timerKey = `${roomCode}:${account.id}`;
-                if (reconnexionTimers.has(timerKey)) {
-                    clearTimeout(reconnexionTimers.get(timerKey));
-                    reconnexionTimers.delete(timerKey);
-                }
+                // enlever le timeKey lorsque la partie est abandonner
+                annulerTimerReconnexion(roomCode, account.id);
 
                 // 2. Quitter la partie (refusé si le joueur ne fait pas partie de cette partie)
                 const left = await leaveGame(roomCode, account.id);
@@ -244,69 +356,26 @@ export function initSocket(server) {
         // Gestion de la déconnexion pour mettre à jour la présence instantanément
         socket.on("disconnect", async () => {
             const roomCode = socket.data.code;
-            if (roomCode) {
-                try {
-                    setTimeout(async () => {
-                        const state = await getGameState(roomCode, io);
-                        if (state) {
-                            io.to(roomCode).emit("partie:etat", state);
-                            io.to(roomCode).emit("partie:spectateurs", { nbSpectateurs: state.nbSpectateurs });
-                        }
-                    }, 100);
-                    const account = socket.data.account;
-                    if (!account) return;
+            if (!roomCode) return;
 
-                    const game = await findGame(roomCode);
-                    if (!game || game.statut !== "en_cours") return;
-
-                    const playerId = Number(account.id);
-                    const estJoueur =
-                        playerId === Number(game.joueur_blanc_id) ||
-                        playerId === Number(game.joueur_noir_id);
-                    if (!estJoueur) return;
-
-                    const timerKey = `${roomCode}:${playerId}`;
-                    if (reconnexionTimers.has(timerKey)) {
-                        clearTimeout(reconnexionTimers.get(timerKey));
+            try {
+                setTimeout(async () => {
+                    const state = await getGameState(roomCode, io);
+                    if (state) {
+                        io.to(roomCode).emit("partie:etat", state);
+                        io.to(roomCode).emit("partie:spectateurs", { nbSpectateurs: state.nbSpectateurs });
                     }
-                    // ajout du timer lorsqu'en attente
-                    io.to(roomCode).emit("partie:reconnexion_attente", {
-                        code: roomCode,
-                        playerId,
-                        login: account.login,
-                        delaiSecondes: 60,
-                    });
-                    const timer = setTimeout(async () => {
-                        reconnexionTimers.delete(timerKey);
-                        try {
-                            const currentGame = await findGame(roomCode);
-                            if (!currentGame || currentGame.statut !== "en_cours") return;
+                }, 100);
 
-                            // Si le joueur ne s'est toujours pas reconnecté dans la room
-                            const sockets = await io.in(roomCode).fetchSockets();
-                            const estToujoursLa = sockets.some(
-                                (s) => Number(s.data.account?.id) === playerId
-                            );
-                            if (estToujoursLa) return;
+                const account = socket.data.account;
+                if (!account) return;
 
-                            const left = await leaveGame(roomCode, playerId);
-                            if (left) {
-                                                                io.to(roomCode).emit("partie:quitte", {
-                                    code: roomCode,
-                                    message                                        : `${account.login} ne s'est pas reconnecté dans les 60 secondes.`,
-                                });
-                            }
-                        } catch (err) {
-                            console.error("Erreur expiration 60s reconnexion:", err);
-                        }
-                    }, DELAI_RECONNEXION_MS);
-
-                    reconnexionTimers.set(timerKey, timer);
-                } catch (err) {
-                    console.error("Erreur disconnect:", err);
-                }
+                await planifierDelaiReconnexion(roomCode, account);
+            } catch (err) {
+                console.error("Erreur disconnect:", err);
             }
         });
+
         socket.on("partie:observer", async ({ code }) => {
             if (!code) return;
             const roomCode = String(code).toUpperCase();
@@ -355,6 +424,7 @@ export function initSocket(server) {
                 });
             }
         });
+
         socket.on("partie:quitter_salon", async ({ code }) => {
             const roomCode = String(code || socket.data.code || "").toUpperCase();
             if (!roomCode) return;
@@ -376,52 +446,7 @@ export function initSocket(server) {
                 const account = socket.data.account;
                 if (!account) return;
 
-                const game = await findGame(roomCode);
-                if (!game || game.statut !== "en_cours") return;
-
-                const playerId = Number(account.id);
-                const estJoueur =
-                    playerId === Number(game.joueur_blanc_id) ||
-                    playerId === Number(game.joueur_noir_id);
-                if (!estJoueur) return;
-
-                const timerKey = `${roomCode}:${playerId}`;
-                if (reconnexionTimers.has(timerKey)) {
-                    clearTimeout(reconnexionTimers.get(timerKey));
-                }
-
-                io.to(roomCode).emit("partie:reconnexion_attente", {
-                    code: roomCode,
-                    playerId,
-                    login: account.login,
-                    delaiSecondes: 60,
-                });
-
-                const timer = setTimeout(async () => {
-                    reconnexionTimers.delete(timerKey);
-                    try {
-                        const currentGame = await findGame(roomCode);
-                        if (!currentGame || currentGame.statut !== "en_cours") return;
-
-                        const sockets = await io.in(roomCode).fetchSockets();
-                        const estToujoursLa = sockets.some(
-                            (s) => Number(s.data.account?.id) === playerId
-                        );
-                        if (estToujoursLa) return;
-
-                        const left = await leaveGame(roomCode, playerId);
-                        if (left) {
-                            io.to(roomCode).emit("partie:quitte", {
-                                code: roomCode,
-                                message: `${account.login} ne s'est pas reconnecté dans les 60 secondes.`,
-                            });
-                        }
-                    } catch (err) {
-                        console.error("Erreur expiration 60s reconnexion:", err);
-                    }
-                }, DELAI_RECONNEXION_MS);
-
-                reconnexionTimers.set(timerKey, timer);
+                await planifierDelaiReconnexion(roomCode, account);
             } catch (err) {
                 console.error("Erreur partie:quitter_salon:", err);
             }

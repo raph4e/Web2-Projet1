@@ -19,7 +19,32 @@ function Pastille({ enLigne, taille = 12 }) {
     );
 }
 
-function Echiquier({ socket, positionInitiale, adversaire, eloBlanc, eloNoir, partieQuittee, erreurSauvegarde, partieCode, monJoueurId, joueurBlancId, joueurBlancLogin, joueurNoirLogin, whiteOnline, blackOnline, estSpectateur = false, nbSpectateurs = 0,onPartieTerminee, }) {
+// Calcule les secondes restantes à partir de l'horodatage d'expiration envoyé par le serveur
+function calculerSecondesRestantes(expiresAt) {
+    if (!expiresAt) return 0;
+    return Math.max(0, Math.ceil((Number(expiresAt) - Date.now()) / 1000));
+}
+
+function Echiquier({
+    socket,
+    positionInitiale,
+    adversaire,
+    eloBlanc,
+    eloNoir,
+    partieQuittee,
+    erreurSauvegarde,
+    partieCode,
+    monJoueurId,
+    joueurBlancId,
+    joueurBlancLogin,
+    joueurNoirLogin,
+    whiteOnline,
+    blackOnline,
+    reconnexionEnCours,
+    estSpectateur = false,
+    nbSpectateurs = 0,
+    onPartieTerminee,
+}) {
     const [nombrePoints, setNombrePoints] = useState(1);
     const [game, setGame] = useState(() => new Chess(positionInitiale));
     const [attenteReconnexion, setAttenteReconnexion] = useState(null);
@@ -41,6 +66,37 @@ function Echiquier({ socket, positionInitiale, adversaire, eloBlanc, eloNoir, pa
         setGame(new Chess(positionInitiale));
     }, [positionInitiale]);
 
+    // Synchronise le décompte actif reçu via l'état de la partie (utile au rafraîchissement)
+    useEffect(() => {
+        if (!reconnexionEnCours) {
+            setAttenteReconnexion(null);
+            return;
+        }
+
+        // N'affiche l'alerte qu'aux autres joueurs / spectateurs
+        if (!estSpectateur && Number(reconnexionEnCours.playerId) === Number(monJoueurId)) {
+            setAttenteReconnexion(null);
+            return;
+        }
+
+        const expiresAt = reconnexionEnCours.expiresAt
+            ? Number(reconnexionEnCours.expiresAt)
+            : Date.now() + Number(reconnexionEnCours.delaiSecondes || 60) * 1000;
+
+        const secondes = calculerSecondesRestantes(expiresAt);
+        if (secondes <= 0) {
+            setAttenteReconnexion(null);
+            return;
+        }
+
+        setAttenteReconnexion({
+            playerId: Number(reconnexionEnCours.playerId),
+            login: reconnexionEnCours.login || "Le joueur",
+            expiresAt,
+            secondes,
+        });
+    }, [reconnexionEnCours, estSpectateur, monJoueurId]);
+
     useEffect(() => {
         if (!partieCode || !socket) return undefined;
 
@@ -52,15 +108,23 @@ function Echiquier({ socket, positionInitiale, adversaire, eloBlanc, eloNoir, pa
             alert(message);
         };
 
-        const handleAttente = ({ code, playerId, login, delaiSecondes = 60 }) => {
+        const handleAttente = ({ code, playerId, login, expiresAt, delaiSecondes = 60 }) => {
             if (code !== partieCode) return;
             // N'affiche l'alerte qu'aux autres joueurs / spectateurs
             if (!estSpectateur && Number(playerId) === Number(monJoueurId)) return;
 
+            const finTimestamp = expiresAt
+                ? Number(expiresAt)
+                : Date.now() + Number(delaiSecondes) * 1000;
+
+            const secondes = calculerSecondesRestantes(finTimestamp);
+            if (secondes <= 0) return;
+
             setAttenteReconnexion({
                 playerId: Number(playerId),
                 login: login || "Le joueur",
-                secondes: delaiSecondes,
+                expiresAt: finTimestamp,
+                secondes,
             });
         };
 
@@ -96,18 +160,21 @@ function Echiquier({ socket, positionInitiale, adversaire, eloBlanc, eloNoir, pa
 
     // Décompte de seconde en seconde pour l'affichage visuel
     useEffect(() => {
-        if (!attenteReconnexion) return undefined;
+        if (!attenteReconnexion?.expiresAt) return undefined;
 
         const intervalle = setInterval(() => {
-            setAttenteReconnexion((prev) => {
-                if (!prev) return null;
-                if (prev.secondes <= 1) return null;
-                return { ...prev, secondes: prev.secondes - 1 };
-            });
-        }, 1000);
+            const restantes = calculerSecondesRestantes(attenteReconnexion.expiresAt);
+            if (restantes <= 0) {
+                setAttenteReconnexion(null);
+            } else {
+                setAttenteReconnexion((prev) =>
+                    prev ? { ...prev, secondes: restantes } : null
+                );
+            }
+        }, 500);
 
         return () => clearInterval(intervalle);
-    }, [attenteReconnexion]);
+    }, [attenteReconnexion?.expiresAt]);
 
     // Met à jour le nombre de points affichés pour l'animation de l'attente de l'adversaire
     useEffect(() => {
