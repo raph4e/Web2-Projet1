@@ -17,7 +17,7 @@ services:
     restart: always
 
   backend:
-    image: ghcr.io/${REGISTRY_OWNER}/backend:${IMAGE_TAG}
+    image: ${BACKEND_IMAGE}:${BACKEND_TAG}
     pull_policy: always
     ports:
       - "3000:3000"
@@ -33,7 +33,7 @@ services:
     restart: always
 
   frontend:
-    image: ghcr.io/${REGISTRY_OWNER}/frontend:${IMAGE_TAG}
+    image: ${FRONTEND_IMAGE}:${FRONTEND_TAG}
     pull_policy: always
     ports:
       - "5173:5173"
