@@ -18,6 +18,7 @@ services:
 
   backend:
     image: ghcr.io/${REGISTRY_OWNER}/backend:${IMAGE_TAG}
+    pull_policy: always
     ports:
       - "3000:3000"
     environment:
@@ -33,6 +34,7 @@ services:
 
   frontend:
     image: ghcr.io/${REGISTRY_OWNER}/frontend:${IMAGE_TAG}
+    pull_policy: always
     ports:
       - "5173:5173"
     depends_on:
