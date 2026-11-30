@@ -60,6 +60,8 @@ function Echiquier({
     const [nombrePoints, setNombrePoints] = useState(1);
     const [game, setGame] = useState(() => new Chess(positionInitiale));
     const [attenteReconnexion, setAttenteReconnexion] = useState(null);
+    // Stocke { scoreBlanc, raison } reçu lors de l'événement "partie:terminee" ou "partie:quitte"
+    const [resultatFinPartie, setResultatFinPartie] = useState(null);
     const [pendule, setPendule] = useState(() => ({
         blancMs: Number(tempsBlancMs ?? 300_000),
         noirMs: Number(tempsNoirMs ?? 300_000),
@@ -82,7 +84,8 @@ function Echiquier({
 
     useEffect(() => {
         setGame(new Chess(positionInitiale));
-    }, [positionInitiale]);
+        setResultatFinPartie(null);
+    }, [positionInitiale, partieCode]);
 
     // Resynchronise l'affichage de la pendule à partir des valeurs autoritaires du serveur (déjà calculées côté serveur)
     useEffect(() => {
@@ -99,7 +102,11 @@ function Echiquier({
     // Défilement visuel uniquement : ne démarre que lorsque dernierCoupAt est défini (après le 1er coup des Blancs)
     // et ne décide jamais de la fin de partie côté client
     useEffect(() => {
-        const partieActive = !partieQuittee && !game.isGameOver() && partieStatut === "en_cours";
+        const partieActive =
+            !partieQuittee &&
+            !game.isGameOver() &&
+            !resultatFinPartie &&
+            partieStatut === "en_cours";
         if (!partieActive || !dernierCoupAt) return undefined;
 
         const baseBlanc = Math.max(0, Number(tempsBlancMs ?? 300_000));
@@ -116,7 +123,7 @@ function Echiquier({
         }, 250);
 
         return () => clearInterval(intervalle);
-    }, [tempsBlancMs, tempsNoirMs, dernierCoupAt, partieStatut, partieQuittee, game]);
+    }, [tempsBlancMs, tempsNoirMs, dernierCoupAt, partieStatut, partieQuittee, resultatFinPartie, game]);
 
     // Synchronise le décompte actif reçu via l'état de la partie (utile au rafraîchissement)
     useEffect(() => {
@@ -189,6 +196,30 @@ function Echiquier({
             });
         };
 
+        const handlePartieTerminee = (payload) => {
+            if (payload?.code && String(payload.code).toUpperCase() !== String(partieCode).toUpperCase()) {
+                return;
+            }
+            setAttenteReconnexion(null);
+            setResultatFinPartie({
+                scoreBlanc: payload?.scoreBlanc ?? null,
+                raison: payload?.raison ?? null,
+            });
+        };
+
+        const handlePartieQuitteEvent = (payload) => {
+            if (payload?.code && String(payload.code).toUpperCase() !== String(partieCode).toUpperCase()) {
+                return;
+            }
+            setAttenteReconnexion(null);
+            if (payload?.scoreBlanc !== undefined && payload?.scoreBlanc !== null) {
+                setResultatFinPartie({
+                    scoreBlanc: payload.scoreBlanc,
+                    raison: "abandon",
+                });
+            }
+        };
+
         const handleFinPartie = () => {
             setAttenteReconnexion(null);
         };
@@ -197,16 +228,18 @@ function Echiquier({
         socket.on("coup:erreur", handleCoupErreur);
         socket.on("partie:reconnexion_attente", handleAttente);
         socket.on("partie:reconnexion_ok", handleOk);
+        socket.on("partie:quitte", handlePartieQuitteEvent);
         socket.on("partie:quitte", handleFinPartie);
-        socket.on("partie:terminee", handleFinPartie);
+        socket.on("partie:terminee", handlePartieTerminee);
 
         return () => {
             socket.off("coup:annonce", handleCoupAnnonce);
             socket.off("coup:erreur", handleCoupErreur);
             socket.off("partie:reconnexion_attente", handleAttente);
             socket.off("partie:reconnexion_ok", handleOk);
+            socket.off("partie:quitte", handlePartieQuitteEvent);
             socket.off("partie:quitte", handleFinPartie);
-            socket.off("partie:terminee", handleFinPartie);
+            socket.off("partie:terminee", handlePartieTerminee);
         };
     }, [partieCode, socket, monJoueurId, estSpectateur]);
 
@@ -230,14 +263,14 @@ function Echiquier({
 
     // Met à jour le nombre de points affichés pour l'animation de l'attente de l'adversaire
     useEffect(() => {
-        if (estSpectateur || monTourReel || game.isGameOver()) return undefined;
+        if (estSpectateur || monTourReel || game.isGameOver() || resultatFinPartie) return undefined;
 
         const intervalle = setInterval(() => {
             setNombrePoints((points) => points === 3 ? 1 : points + 1);
         }, 500);
 
         return () => clearInterval(intervalle);
-    }, [estSpectateur, monTourReel, game]);
+    }, [estSpectateur, monTourReel, game, resultatFinPartie]);
     // Detecte lorsque partie terminer 
     const partieTermineeNotifieeRef = useRef(false);
 
@@ -251,11 +284,17 @@ function Echiquier({
         onPartieTerminee?.();
     }, [estSpectateur, game, onPartieTerminee]);
 
+    // Émet l'événement d'abandon vers le serveur pour déclarer forfait et donner la victoire à l'adversaire
+    function handleAbandonner() {
+        if (!socket || !partieCode || estSpectateur || partieEstTerminee) return;
+        socket.emit("partie:abandonner", { code: partieCode });
+    }
+
     // Gestion du déplacement via react-chessboard et chess.js
     function onDrop(sourceSquare, targetSquare) {
         const current = new Chess(game.fen());
         if (estSpectateur) return false;
-        if (!monTourReel || current.turn() !== maCouleur || game.isGameOver()) return false;
+        if (!monTourReel || current.turn() !== maCouleur || game.isGameOver() || resultatFinPartie) return false;
 
         const piece = current.get(sourceSquare);
         if (!piece) return false;
@@ -290,12 +329,35 @@ function Echiquier({
         return false;
     }
 
+    // Construit le texte décrivant le gagnant ou le match nul à partir de scoreBlanc (ou de la position)
+    const getTexteGagnant = () => {
+        const nomBlanc = joueurBlancLogin || "Blancs";
+        const nomNoir = joueurNoirLogin || "Noirs";
+
+        let score = resultatFinPartie?.scoreBlanc;
+        if (score === undefined || score === null) {
+            if (game.isCheckmate()) {
+                score = game.turn() === "w" ? 0 : 1;
+            } else if (game.isDraw() || game.isStalemate()) {
+                score = 0.5;
+            }
+        }
+
+        if (score === 1) return `Victoire de ${nomBlanc} (Blancs)`;
+        if (score === 0) return `Victoire de ${nomNoir} (Noirs)`;
+        if (score === 0.5) return "Match nul";
+        return null;
+    };
+
     // Détermine le message de titre en fonction de l'état du jeu
     const getTitreMessage = () => {
         if (partieQuittee) return partieQuittee;
+        const texteGagnant = getTexteGagnant();
+        if (texteGagnant) return `${texteGagnant} !`;
         if (game.isCheckmate()) return "Échec et mat !";
         if (game.isDraw()) return "Match nul !";
         if (game.isStalemate()) return "Pat ! (Match nul)";
+        if (resultatFinPartie?.raison === "temps_ecoule") return "Temps écoulé !";
         if (estSpectateur) {
             const tourTexte = game.turn() === "w" ? "Blancs" : "Noirs";
             return `Mode spectateur — Tour des ${tourTexte}`;
@@ -307,6 +369,8 @@ function Echiquier({
     };
 
     const tourActif = game.turn();
+    const texteGagnant = getTexteGagnant();
+    const partieEstTerminee = Boolean(partieQuittee || game.isGameOver() || resultatFinPartie);
 
     return (
         <div className="hero-body p-0">
@@ -325,7 +389,7 @@ function Echiquier({
                     </p>
                 )}
 
-                {attenteReconnexion && !partieQuittee && !game.isGameOver() && (
+                {attenteReconnexion && !partieQuittee && !game.isGameOver() && !resultatFinPartie && (
                     <div className="notification is-warning mb-4 mx-auto" style={{ maxWidth: "520px" }} role="status">
                         Le joueur <strong>{attenteReconnexion.login}</strong> est déconnecté, veuillez patienter{" "}
                         <strong>{attenteReconnexion.secondes}</strong> de seconde sinon il sera déclaré forfait.
@@ -364,15 +428,39 @@ function Echiquier({
                     </span>
                 </div>
 
+                {/* --- BOUTON ABANDONNER POUR LE JOUEUR ACTIF --- */}
+                {!estSpectateur && !partieEstTerminee && partieCode && (
+                    <div className="mb-4">
+                        <button
+                            type="button"
+                            className="button is-danger is-outlined is-small"
+                            onClick={handleAbandonner}
+                        >
+                            Abandonner
+                        </button>
+                    </div>
+                )}
+
                 {/* --- MESSAGE DE FIN DE PARTIE SI NÉCESSAIRE --- */}
-                {(partieQuittee || game.isGameOver()) && (
-                    <p className="has-text-white mb-4">
-                        {game.isCheckmate()
-                            ? "La partie est terminée par échec et mat."
-                            : game.isDraw() || game.isStalemate()
-                                ? "La partie s'est terminée sur un match nul."
-                                : "La partie est terminée."}
-                    </p>
+                {partieEstTerminee && (
+                    <div className="mb-4">
+                        {texteGagnant && (
+                            <p className="has-text-white has-text-weight-bold mb-1">
+                                Gagnant : {texteGagnant}
+                            </p>
+                        )}
+                        <p className="has-text-white">
+                            {resultatFinPartie?.raison === "abandon"
+                                ? "La partie est terminée par abandon."
+                                : resultatFinPartie?.raison === "temps_ecoule"
+                                    ? "La partie est terminée par dépassement de temps."
+                                    : game.isCheckmate()
+                                        ? "La partie est terminée par échec et mat."
+                                        : game.isDraw() || game.isStalemate()
+                                            ? "La partie s'est terminée sur un match nul."
+                                            : "La partie est terminée."}
+                        </p>
+                    </div>
                 )}
 
                 {/* --- L'ÉCHIQUIER --- */}
@@ -389,7 +477,7 @@ function Echiquier({
                                 position={game.fen()}
                                 boardOrientation={jeSuisBlanc ? "white":"black"}
                                 onPieceDrop={onDrop}
-                                arePiecesDraggable={!estSpectateur && monTourReel && !game.isGameOver()}
+                                arePiecesDraggable={!estSpectateur && monTourReel && !game.isGameOver() && !resultatFinPartie}
                             />
                         </div>
                     </div>

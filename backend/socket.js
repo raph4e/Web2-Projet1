@@ -494,6 +494,9 @@ export function initSocket(server) {
                 annulerTimerReconnexion(roomCode, account.id);
                 annulerTimerPendule(roomCode);
 
+                // Récupère la partie avant abandon pour identifier qui a abandonné et qui gagne
+                const gameAvantAbandon = await findGame(roomCode);
+
                 // 2. Quitter la partie (refusé si le joueur ne fait pas partie de cette partie)
                 const left = await leaveGame(roomCode, account.id);
                 if (!left) {
@@ -501,11 +504,22 @@ export function initSocket(server) {
                     return;
                 }
 
-                // 3. Prévenir tout le monde dans la room
+                // scoreBlanc = 0 si les Blancs abandonnent (Noirs gagnent), 1 si les Noirs abandonnent (Blancs gagnent)
+                const estBlancAbandon = Number(gameAvantAbandon?.joueur_blanc_id) === Number(account.id);
+                const scoreBlanc = estBlancAbandon ? 0 : 1;
+
+                // 3. Prévenir tout le monde dans la room avec l'auteur de l'abandon et le score résultant
                 io.to(roomCode).emit("partie:quitte", {
                     code: roomCode,
+                    joueurId: Number(account.id),
+                    scoreBlanc,
                     message: `${account.login} a abandonné la partie`,
                 });
+
+                const state = await getGameState(roomCode, io);
+                if (state) {
+                    io.to(roomCode).emit("partie:etat", state);
+                }
             } catch (err) {
                 console.error("Erreur partie:abandonner", err);
                 socket.emit("partie:erreur", { message: err.message });
