@@ -51,7 +51,8 @@ function App() {
 
 
 
-   
+
+
 
 
     const actualiserCompte = useCallback(async () => {
@@ -82,7 +83,7 @@ function App() {
         partieEnCoursRef.current = partieEnCours;
     }, [partieEnCours]);
 
-   
+
 
 
     // Initialisation ou mise à jour de la connexion socket avec le jeton d'authentification
@@ -107,6 +108,7 @@ function App() {
                 joueur_noir_login: partie.joueur_noir_login ?? partie.joueurNoirLogin,
                 whiteOnline: partie.whiteOnline,
                 blackOnline: partie.blackOnline,
+                reconnexionEnCours: partie.reconnexionEnCours ?? null,
             };
 
             const moi = Number(compte?.id);
@@ -334,7 +336,7 @@ function App() {
                 const dataCompte = await compteResponse.json();
                 setCompte(dataCompte);
                 setErreurSauvegarde(null);
-                
+
             } catch (error) {
                 setErreurSauvegarde(error.message);
             }
@@ -517,6 +519,7 @@ function App() {
                             blackOnline={partie?.blackOnline}
                             joueurBlancLogin={partie?.joueur_blanc_login}
                             joueurNoirLogin={partie?.joueur_noir_login}
+                            reconnexionEnCours={partie?.reconnexionEnCours}
                             estSpectateur={estSpectateur}
                             nbSpectateurs={nbSpectateurs}
                             onPartieTerminee={actualiserCompte}
@@ -540,7 +543,7 @@ function App() {
                             onJoindre={() => {
                                 setPartieQuittee(null);
                                 setPage("joindre");
-                                
+
                             }}
                             onHistorique={() => setPage("historique")}
                             //ajout
@@ -586,6 +589,7 @@ function App() {
                             blackOnline={partie?.blackOnline}
                             joueurBlancLogin={partie?.joueur_blanc_login}
                             joueurNoirLogin={partie?.joueur_noir_login}
+                            reconnexionEnCours={partie?.reconnexionEnCours}
                             estSpectateur={true}
                             nbSpectateurs={nbSpectateurs}
                         />
