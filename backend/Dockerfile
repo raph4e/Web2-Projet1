@@ -9,13 +9,13 @@ FROM node:24-alpine
 WORKDIR /app
 
 # Copie des fichiers de dépendances
-COPY package*.json ./
+COPY backend/package*.json ./
 
 # Installation des dépendances, y compris les outils de test (pg-mem, supertest)
 RUN npm ci
 
 # Copie du reste du code source
-COPY . .
+COPY backend/ .
 
 # Exposition du port
 EXPOSE 3000
