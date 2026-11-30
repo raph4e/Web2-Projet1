@@ -65,7 +65,7 @@ test('joinGame renvoie l\'adversaire et passe la partie en cours', async () => {
   assert.equal(resultat.monTour, false);
   assert.equal(resultat.temps_blanc_ms, 300000);
   assert.equal(resultat.temps_noir_ms, 300000);
-  assert.ok(resultat.dernier_coup_at);
+  assert.equal(resultat.dernier_coup_at, null);
 
   const partie = await findGame(code);
   assert.equal(partie.statut, 'en_cours');
