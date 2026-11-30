@@ -45,11 +45,37 @@ async function demarrerServeurSocket(t, code) {
   });
 
   const clients = [];
-  // Termine la partie avant les déconnexions pour éviter le délai de reconnexion de 60 secondes.
+  // Ferme proprement les clients Socket.IO, le serveur Socket.IO et le serveur HTTP à la fin du test.
   t.after(async () => {
-    await db.query("UPDATE parties SET statut = 'terminee' WHERE code = $1", [code]);
-    clients.forEach((client) => client.disconnect());
-    await new Promise((resolve) => socketServer.close(resolve));
+    for (const client of clients) {
+      client.removeAllListeners();
+      client.disconnect();
+      client.close();
+    }
+    socketServer.disconnectSockets(true);
+
+    await Promise.race([
+      new Promise((resolve) => {
+        try {
+          socketServer.close(() => {
+            if (server.listening) {
+              server.close(() => resolve());
+            } else {
+              resolve();
+            }
+          });
+        } catch {
+          resolve();
+        }
+      }),
+      new Promise((resolve) => setTimeout(resolve, 1000)),
+    ]);
+
+    try {
+      await db.query("UPDATE parties SET statut = 'terminee' WHERE code = $1", [code]);
+    } catch {
+      // Ignore si la base est déjà nettoyée ou réinitialisée.
+    }
   });
 
   const { port } = server.address();
@@ -248,12 +274,13 @@ test('coup:joue refuse le coup et termine la partie si le temps est epuise', asy
   const { connecter } = await demarrerServeurSocket(t, code);
   const socketBlanc = await connecter(blanc.id);
 
+  // Écoute partie:terminee avant partie:rejoindre au cas où le serveur détecte l'expiration dès la jointure.
   const etatInitial = attendreEvenement(socketBlanc, 'partie:etat');
+  const finPartieRecue = attendreEvenement(socketBlanc, 'partie:terminee');
   socketBlanc.emit('partie:rejoindre', { code });
   await etatInitial;
 
   const erreurRecue = attendreEvenement(socketBlanc, 'coup:erreur');
-  const finPartieRecue = attendreEvenement(socketBlanc, 'partie:terminee');
   socketBlanc.emit('coup:joue', { code, from: 'e2', to: 'e4' });
 
   const [erreur, finPartie] = await Promise.all([erreurRecue, finPartieRecue]);

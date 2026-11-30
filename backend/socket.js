@@ -30,6 +30,51 @@ export function initSocket(server) {
     // Stocke le timeout de pendule actif par code de partie (clé : roomCode en majuscules)
     const penduleTimers = new Map();
 
+    // Garde la trace des autres timeouts (ex. mise à jour de présence différée) pour les nettoyer à la fermeture
+    const pendingTimeouts = new Set();
+    let isClosing = false;
+
+    function scheduleTimeout(fn, delayMs) {
+        if (isClosing) return null;
+        const timer = setTimeout(async () => {
+            pendingTimeouts.delete(timer);
+            if (isClosing) return;
+            try {
+                await fn();
+            } catch (err) {
+                if (!isClosing) {
+                    console.error("Erreur timeout différé:", err);
+                }
+            }
+        }, delayMs);
+        timer.unref?.();
+        pendingTimeouts.add(timer);
+        return timer;
+    }
+
+    function cleanupAllTimers() {
+        isClosing = true;
+
+        for (const timer of pendingTimeouts) {
+            clearTimeout(timer);
+        }
+        pendingTimeouts.clear();
+
+        for (const entry of reconnexionTimers.values()) {
+            clearTimeout(entry.timer);
+        }
+        reconnexionTimers.clear();
+
+        for (const timer of penduleTimers.values()) {
+            clearTimeout(timer);
+        }
+        penduleTimers.clear();
+    }
+
+    io.on("close", cleanupAllTimers);
+    io.engine?.on("close", cleanupAllTimers);
+    server.once?.("close", cleanupAllTimers);
+
     function annulerTimerPendule(roomCode) {
         const key = String(roomCode).toUpperCase();
         const timer = penduleTimers.get(key);
@@ -67,9 +112,10 @@ export function initSocket(server) {
     // Déclenche la défaite au temps si le joueur actif épuise sa pendule
     async function traiterExpirationPendule(roomCode, couleurPerdante) {
         annulerTimerPendule(roomCode);
+        if (isClosing) return;
         try {
             const currentGame = await findGame(roomCode);
-            if (!currentGame || currentGame.statut !== "en_cours" || !currentGame.dernier_coup_at) return;
+            if (isClosing || !currentGame || currentGame.statut !== "en_cours" || !currentGame.dernier_coup_at) return;
 
             const { tempsBlancMs, tempsNoirMs } = getTempsActuels(currentGame);
             const estBlancPerdant = couleurPerdante === "w";
@@ -88,7 +134,7 @@ export function initSocket(server) {
             const referenceId = estBlancPerdant ? currentGame.joueur_blanc_id : currentGame.joueur_noir_id;
             const terminee = await updatePlayersElo(roomCode, referenceId, scoreBlanc);
 
-            if (terminee) {
+            if (terminee && !isClosing) {
                 annulerTimerReconnexion(roomCode, currentGame.joueur_blanc_id);
                 annulerTimerReconnexion(roomCode, currentGame.joueur_noir_id);
                 io.to(roomCode).emit("partie:terminee", {
@@ -97,10 +143,12 @@ export function initSocket(server) {
                     raison: "temps_ecoule",
                 });
                 const state = await getGameState(roomCode, io);
-                if (state) io.to(roomCode).emit("partie:etat", state);
+                if (state && !isClosing) io.to(roomCode).emit("partie:etat", state);
             }
         } catch (err) {
-            console.error("Erreur expiration pendule:", err);
+            if (!isClosing) {
+                console.error("Erreur expiration pendule:", err);
+            }
         }
     }
 
@@ -108,6 +156,7 @@ export function initSocket(server) {
     function planifierTimerPendule(roomCode, game) {
         const key = String(roomCode).toUpperCase();
         annulerTimerPendule(key);
+        if (isClosing) return;
 
         // Ne démarre le timer qu'une fois la pendule lancée (après le 1er coup des Blancs)
         if (!game || game.statut !== "en_cours" || !game.dernier_coup_at) return;
@@ -121,8 +170,10 @@ export function initSocket(server) {
         }
 
         const timer = setTimeout(() => {
+            penduleTimers.delete(key);
             traiterExpirationPendule(key, tour);
         }, restantMs);
+        timer.unref?.();
 
         penduleTimers.set(key, timer);
     }
@@ -158,9 +209,10 @@ export function initSocket(server) {
 
     /* Calcule l'etat de la partie + presense en ligne des joueurs + reconnexion en cours */
     async function getGameState(code, ioInstance) {
+        if (isClosing) return null;
         const roomCode = String(code).toUpperCase();
         const game = await findGame(roomCode);
-        if (!game) {
+        if (!game || isClosing) {
             return null;
         }
 
@@ -218,8 +270,9 @@ export function initSocket(server) {
 
     // Planifie le délai de 60 s avec un timestamp d'expiration côté serveur
     async function planifierDelaiReconnexion(roomCode, account) {
+        if (isClosing) return;
         const game = await findGame(roomCode);
-        if (!game || game.statut !== "en_cours") return;
+        if (isClosing || !game || game.statut !== "en_cours") return;
 
         const playerId = Number(account.id);
         const estJoueur =
@@ -232,7 +285,7 @@ export function initSocket(server) {
         const dejaConnecteAilleurs = socketsActifs.some(
             (s) => Number(s.data.account?.id) === playerId
         );
-        if (dejaConnecteAilleurs) return;
+        if (dejaConnecteAilleurs || isClosing) return;
 
         annulerTimerReconnexion(roomCode, playerId);
 
@@ -250,33 +303,37 @@ export function initSocket(server) {
 
         const timer = setTimeout(async () => {
             reconnexionTimers.delete(timerKey);
+            if (isClosing) return;
             try {
                 const currentGame = await findGame(roomCode);
-                if (!currentGame || currentGame.statut !== "en_cours") return;
+                if (isClosing || !currentGame || currentGame.statut !== "en_cours") return;
 
                 // Si le joueur ne s'est toujours pas reconnecté dans la room
                 const sockets = await io.in(roomCode).fetchSockets();
                 const estToujoursLa = sockets.some(
                     (s) => Number(s.data.account?.id) === playerId
                 );
-                if (estToujoursLa) return;
+                if (estToujoursLa || isClosing) return;
 
                 const left = await leaveGame(roomCode, playerId);
-                if (left) {
+                if (left && !isClosing) {
                     annulerTimerPendule(roomCode);
                     io.to(roomCode).emit("partie:quitte", {
                         code: roomCode,
                         message: `${account.login} ne s'est pas reconnecté dans les 60 secondes.`,
                     });
                     const state = await getGameState(roomCode, io);
-                    if (state) {
+                    if (state && !isClosing) {
                         io.to(roomCode).emit("partie:etat", state);
                     }
                 }
             } catch (err) {
-                console.error("Erreur expiration 60s reconnexion:", err);
+                if (!isClosing) {
+                    console.error("Erreur expiration 60s reconnexion:", err);
+                }
             }
         }, DELAI_RECONNEXION_MS);
+        timer.unref?.();
 
         reconnexionTimers.set(timerKey, {
             timer,
@@ -303,6 +360,7 @@ export function initSocket(server) {
 
         // On envoie aussi l'état de la partie pour la reconnexion (exigence technique)
         socket.on("partie:rejoindre", async ({ code }) => {
+            if (isClosing) return;
             const roomCode = String(code).toUpperCase();
 
             socket.join(roomCode);
@@ -321,6 +379,7 @@ export function initSocket(server) {
             }
 
             const game = await findGame(roomCode);
+            if (isClosing) return;
             if (!game) {
                 socket.emit("partie:erreur", { message: "Partie introuvable." });
                 return;
@@ -334,6 +393,7 @@ export function initSocket(server) {
 
             // Récupère directement l'état complet avec la présence en ligne et le délai actif
             const state = await getGameState(roomCode, io);
+            if (isClosing) return;
             if (!state) {
                 socket.emit("partie:erreur", { message: "Partie introuvable." });
                 return;
@@ -346,6 +406,7 @@ export function initSocket(server) {
 
         socket.on("coup:joue", async ({ code, from, to, promotion = "q" }) => {
             try {
+                if (isClosing) return;
                 // Vérifier que la personne est connectée (pas un spectateur)
                 const account = socket.data.account;
                 if (!account) {
@@ -355,6 +416,7 @@ export function initSocket(server) {
                 // Vérifier que la partie existe bel et bien
                 const roomCode = String(code).toUpperCase();
                 const game = await findGame(roomCode);
+                if (isClosing) return;
                 if (!game) {
                     socket.emit("coup:erreur", { message: "Partie introuvable." });
                     return;
@@ -404,7 +466,7 @@ export function initSocket(server) {
                     annulerTimerPendule(roomCode);
                     const scoreBlanc = couleurJoueur === "w" ? 0 : 1;
                     const terminee = await updatePlayersElo(roomCode, account.id, scoreBlanc);
-                    if (terminee) {
+                    if (terminee && !isClosing) {
                         annulerTimerReconnexion(roomCode, joueurBlancId);
                         annulerTimerReconnexion(roomCode, joueurNoirId);
                         io.to(roomCode).emit("partie:terminee", {
@@ -414,7 +476,7 @@ export function initSocket(server) {
                         });
                     }
                     const state = await getGameState(roomCode, io);
-                    if (state) io.to(roomCode).emit("partie:etat", state);
+                    if (state && !isClosing) io.to(roomCode).emit("partie:etat", state);
                     socket.emit("coup:erreur", { message: "Temps écoulé." });
                     return;
                 }
@@ -459,29 +521,32 @@ export function initSocket(server) {
                 if (scoreBlanc !== null) {
                     annulerTimerPendule(roomCode);
                     const terminee = await updatePlayersElo(roomCode, account.id, scoreBlanc);
-                    if (terminee) {
+                    if (terminee && !isClosing) {
                         annulerTimerReconnexion(roomCode, joueurBlancId);
                         annulerTimerReconnexion(roomCode, joueurNoirId);
                         io.to(roomCode).emit("partie:terminee", { code: roomCode, scoreBlanc });
                     }
                 } else {
                     const updatedGame = await findGame(roomCode);
-                    if (updatedGame?.statut === "en_cours") {
+                    if (updatedGame?.statut === "en_cours" && !isClosing) {
                         planifierTimerPendule(roomCode, updatedGame);
                     }
                 }
 
                 // Diffuse l'état actualisé (position + présence + pendule) à toute la room
                 const state = await getGameState(roomCode, io);
-                if (state) io.to(roomCode).emit("partie:etat", state);
+                if (state && !isClosing) io.to(roomCode).emit("partie:etat", state);
             } catch (err) {
-                console.error("Erreur coup:joue", err);
-                socket.emit("coup:erreur", { message: err.message });
+                if (!isClosing) {
+                    console.error("Erreur coup:joue", err);
+                    socket.emit("coup:erreur", { message: err.message });
+                }
             }
         });
 
         socket.on("partie:abandonner", async ({ code }) => {
             try {
+                if (isClosing) return;
                 const roomCode = String(code).toUpperCase();
 
                 // 1. Refuser les spectateurs
@@ -517,40 +582,45 @@ export function initSocket(server) {
                 });
 
                 const state = await getGameState(roomCode, io);
-                if (state) {
+                if (state && !isClosing) {
                     io.to(roomCode).emit("partie:etat", state);
                 }
             } catch (err) {
-                console.error("Erreur partie:abandonner", err);
-                socket.emit("partie:erreur", { message: err.message });
+                if (!isClosing) {
+                    console.error("Erreur partie:abandonner", err);
+                    socket.emit("partie:erreur", { message: err.message });
+                }
             }
         });
 
         // Gestion de la déconnexion pour mettre à jour la présence instantanément
         socket.on("disconnect", async () => {
+            if (isClosing) return;
             const roomCode = socket.data.code;
             if (!roomCode) return;
 
             try {
-                setTimeout(async () => {
+                scheduleTimeout(async () => {
                     const state = await getGameState(roomCode, io);
-                    if (state) {
+                    if (state && !isClosing) {
                         io.to(roomCode).emit("partie:etat", state);
                         io.to(roomCode).emit("partie:spectateurs", { nbSpectateurs: state.nbSpectateurs });
                     }
                 }, 100);
 
                 const account = socket.data.account;
-                if (!account) return;
+                if (!account || isClosing) return;
 
                 await planifierDelaiReconnexion(roomCode, account);
             } catch (err) {
-                console.error("Erreur disconnect:", err);
+                if (!isClosing) {
+                    console.error("Erreur disconnect:", err);
+                }
             }
         });
 
         socket.on("partie:observer", async ({ code }) => {
-            if (!code) return;
+            if (isClosing || !code) return;
             const roomCode = String(code).toUpperCase();
 
             // Si le socket observait déjà une autre partie, on quitte l'ancienne room d'abord
@@ -558,7 +628,7 @@ export function initSocket(server) {
                 const previousCode = socket.data.code;
                 socket.leave(previousCode);
                 const prevState = await getGameState(previousCode, io);
-                if (prevState) {
+                if (prevState && !isClosing) {
                     io.to(previousCode).emit("partie:spectateurs", {
                         nbSpectateurs: prevState.nbSpectateurs,
                     });
@@ -569,6 +639,7 @@ export function initSocket(server) {
             socket.data.code = roomCode;
 
             const state = await getGameState(roomCode, io);
+            if (isClosing) return;
             if (!state) {
                 socket.emit("partie:erreur", { message: "Partie introuvable." });
                 return;
@@ -582,6 +653,7 @@ export function initSocket(server) {
         });
 
         socket.on("partie:quitter_observation", async ({ code }) => {
+            if (isClosing) return;
             const targetCode = String(code || socket.data.code || "").toUpperCase();
             if (!targetCode) return;
 
@@ -591,7 +663,7 @@ export function initSocket(server) {
             }
 
             const state = await getGameState(targetCode, io);
-            if (state) {
+            if (state && !isClosing) {
                 io.to(targetCode).emit("partie:spectateurs", {
                     nbSpectateurs: state.nbSpectateurs,
                 });
@@ -599,6 +671,7 @@ export function initSocket(server) {
         });
 
         socket.on("partie:quitter_salon", async ({ code }) => {
+            if (isClosing) return;
             const roomCode = String(code || socket.data.code || "").toUpperCase();
             if (!roomCode) return;
 
@@ -608,20 +681,22 @@ export function initSocket(server) {
                     socket.data.code = null;
                 }
 
-                setTimeout(async () => {
+                scheduleTimeout(async () => {
                     const state = await getGameState(roomCode, io);
-                    if (state) {
+                    if (state && !isClosing) {
                         io.to(roomCode).emit("partie:etat", state);
                         io.to(roomCode).emit("partie:spectateurs", { nbSpectateurs: state.nbSpectateurs });
                     }
                 }, 100);
 
                 const account = socket.data.account;
-                if (!account) return;
+                if (!account || isClosing) return;
 
                 await planifierDelaiReconnexion(roomCode, account);
             } catch (err) {
-                console.error("Erreur partie:quitter_salon:", err);
+                if (!isClosing) {
+                    console.error("Erreur partie:quitter_salon:", err);
+                }
             }
         });
     });

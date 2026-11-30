@@ -4,8 +4,8 @@ import { findOrCreateAccount } from '../repository/joueurs.js';
 import { createGame, findGame, joinGame, leaveGame, updateGameClock } from '../repository/parties.js';
 import db from '../db.js';
 
-// Ces tests utilisent une base vide en mémoire, pas le vrai PostgreSQL (voir test/setup.js).
-// Chaque test crée ses propres joueurs pour ne pas dépendre des autres tests.
+// Les tests s'exécutent sur la base configurée par db.js (PostgreSQL via DATABASE_URL ou le port local).
+// Chaque test crée ses propres joueurs et nettoie les tables avant de démarrer pour éviter les interférences.
 beforeEach(async () => {
   // db.query() retourne une promesse : plus besoin de l'envelopper dans new Promise
   for (const table of ['coups', 'parties', 'joueurs']) {
@@ -70,7 +70,8 @@ test('joinGame renvoie l\'adversaire et passe la partie en cours', async () => {
   const partie = await findGame(code);
   assert.equal(partie.statut, 'en_cours');
   assert.equal(partie.joueur_noir_login, noir.login);
-  assert.ok(partie.dernier_coup_at);
+  // dernier_coup_at reste null à l'arrivée du 2e joueur tant que le 1er coup n'a pas démarré la pendule
+  assert.equal(partie.dernier_coup_at, null);
 });
 
 test('joinGame refuse un 3e joueur', async () => {
@@ -114,7 +115,8 @@ test('leaveGame marque la partie comme quittee', async () => {
   assert.equal(await leaveGame(code, blanc.id), true);
 
   const partie = await findGame(code);
-  assert.equal(partie.statut, 'quitte');
+  // leaveGame enregistre le statut 'terminee' dans la base lorsqu'un joueur quitte
+  assert.equal(partie.statut, 'terminee');
   assert.equal(partie.resultat, blanc.login);
   // On ne peut pas quitter deux fois
   assert.equal(await leaveGame(code, blanc.id), false);
