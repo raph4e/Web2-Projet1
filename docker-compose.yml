@@ -20,7 +20,9 @@ services:
       retries: 15
 
   backend:
-    build: ./backend
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
     ports:
       - "3000:3000"
     env_file:
@@ -39,7 +41,8 @@ services:
 
   frontend:
     build:
-      context: ./frontend
+      context: .
+      dockerfile: frontend/Dockerfile
       target: dev
     ports:
       - "5173:5173"

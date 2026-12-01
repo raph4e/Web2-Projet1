@@ -20,6 +20,20 @@ export async function updateGameFEN(gameId, FEN, playerId) {
     return resultat.rowCount > 0;
 }
 
+// Met à jour la pendule (temps restant des deux joueurs + horodatage du dernier coup) d'une partie en cours.
+export async function updateGameClock(gameId, tempsBlancMs, tempsNoirMs, dernierCoupAt) {
+    const resultat = await db.query(
+        `UPDATE parties
+         SET temps_blanc_ms = $1,
+             temps_noir_ms = $2,
+             dernier_coup_at = $3
+         WHERE id = $4
+           AND statut = 'en_cours'`,
+        [Math.max(0, Math.round(tempsBlancMs)), Math.max(0, Math.round(tempsNoirMs)), dernierCoupAt, gameId],
+    );
+    return resultat.rowCount > 0;
+}
+
 // Crée une nouvelle partie pour le joueur. Retourne le code, ou null s'il est déjà dans une partie.
 export async function createGame(playerId, FEN) {
     const { rows } = await db.query(
@@ -57,6 +71,9 @@ export async function findGame(code) {
       parties.resultat,
       parties.joueur_blanc_id,
       parties.joueur_noir_id,
+      parties.temps_blanc_ms,
+      parties.temps_noir_ms,
+      parties.dernier_coup_at,
       blanc.login AS joueur_blanc_login,
       blanc.elo AS joueur_blanc_elo,
       noir.login AS joueur_noir_login,
@@ -76,15 +93,15 @@ export async function findGame(code) {
   return rows[0];
 }
 
-// Marque la partie comme quittée et enregistre le nom du joueur sortant.
+// Marque la partie comme terminée et met à jour l'Elo des joueurs si la partie était en cours.
 // Tout se fait dans une transaction : si la mise à jour de l'Elo échoue, la partie
-// n'est pas marquée comme quittée non plus.
+// n'est pas marquée comme terminée non plus.
 export function leaveGame(code, playerId) {
     return withTransaction(async (client) => {
         // On récupère aussi le login du joueur qui quitte (jointure "moi") pour l'écrire
-        // dans resultat juste après.
+        // dans resultat si la partie n'a pas encore d'adversaire.
         const { rows } = await client.query(
-            `SELECT parties.statut, parties.joueur_blanc_id, parties.joueur_noir_id,
+            `SELECT parties.id, parties.statut, parties.joueur_blanc_id, parties.joueur_noir_id,
                     moi.login AS login_sortant
              FROM parties
              JOIN joueurs AS moi ON moi.id = $2
@@ -98,7 +115,8 @@ export function leaveGame(code, playerId) {
 
         const miseAJour = await client.query(
             `UPDATE parties
-             SET statut = 'quitte',
+             SET statut = 'terminee',
+                 date_fin = CURRENT_TIMESTAMP,
                  resultat = $3
              WHERE code = $2
                AND statut IN ('en_attente', 'en_cours')
@@ -110,8 +128,13 @@ export function leaveGame(code, playerId) {
         const hasOpponent = game.joueur_blanc_id && game.joueur_noir_id;
         if (game.statut !== "en_cours" || !hasOpponent) return true;
 
-        // Le joueur qui quitte perd la partie
+        // Le joueur qui quitte perd la partie ; le gagnant est enregistré dans resultat
         const scoreBlanc = playerId === game.joueur_blanc_id ? 0 : 1;
+        const gagnantId = scoreBlanc === 1 ? game.joueur_blanc_id : game.joueur_noir_id;
+        const gagnant = await client.query("SELECT login FROM joueurs WHERE id = $1", [gagnantId]);
+        const resultatGagnant = gagnant.rows[0]?.login ?? null;
+        await client.query("UPDATE parties SET resultat = $1 WHERE id = $2", [resultatGagnant, game.id]);
+
         await applyPlayersElo(client, game.joueur_blanc_id, game.joueur_noir_id, scoreBlanc);
         return true;
     });
@@ -194,6 +217,9 @@ async function loadGame(code, playerId) {
     const { rows } = await db.query(
         `SELECT parties.id,
                 parties.statut,
+                parties.temps_blanc_ms,
+                parties.temps_noir_ms,
+                parties.dernier_coup_at,
                 -- CASE ... THEN 1 ELSE 0 : PostgreSQL renverrait sinon true/false au lieu de 1/0
                 CASE WHEN parties.joueur_blanc_id = $1 THEN 1 ELSE 0 END AS joueur_est_blanc,
                 coups."FEN" AS "FEN",
@@ -248,9 +274,11 @@ export async function joinGame(code, playerId) {
     // Le joueur est déjà dans cette partie en cours : on la recharge simplement
     if (currentGame) return loadGame(code, playerId);
 
+    // La pendule ne démarre pas à l'entrée du 2e joueur : dernier_coup_at reste NULL jusqu'au 1er coup des Blancs
     const miseAJour = await db.query(
         `UPDATE parties
-         SET joueur_noir_id = $1, statut = 'en_cours'
+         SET joueur_noir_id = $1,
+             statut = 'en_cours'
          WHERE code = $2
            AND statut = 'en_attente'
            AND joueur_blanc_id != $1
@@ -277,6 +305,9 @@ export async function findActiveGames() {
       parties.statut,
       parties.joueur_blanc_id,
       parties.joueur_noir_id,
+      parties.temps_blanc_ms,
+      parties.temps_noir_ms,
+      parties.dernier_coup_at,
       blanc.login AS joueur_blanc_login,
       noir.login AS joueur_noir_login,
       dernier_coup."FEN" AS "FEN"

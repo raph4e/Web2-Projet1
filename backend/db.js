@@ -32,15 +32,23 @@ await db.query(`
         statut TEXT NOT NULL DEFAULT 'en_attente',
         tour TEXT NOT NULL DEFAULT 'blanc',
         resultat TEXT,
+        temps_blanc_ms INTEGER NOT NULL DEFAULT 300000,
+        temps_noir_ms INTEGER NOT NULL DEFAULT 300000,
+        dernier_coup_at BIGINT,
         date_creation TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         date_fin TIMESTAMP
     );
-
+    ALTER TABLE parties ALTER COLUMN statut SET DEFAULT 'en_attente';
     CREATE TABLE IF NOT EXISTS coups (
         id SERIAL PRIMARY KEY,
         partie_id INTEGER NOT NULL REFERENCES parties(id),
         "FEN" TEXT
     );
+
+    -- Ajoute les colonnes de pendule si la table "parties" existait déjà avant cette étape
+    ALTER TABLE parties ADD COLUMN IF NOT EXISTS temps_blanc_ms INTEGER NOT NULL DEFAULT 300000;
+    ALTER TABLE parties ADD COLUMN IF NOT EXISTS temps_noir_ms INTEGER NOT NULL DEFAULT 300000;
+    ALTER TABLE parties ADD COLUMN IF NOT EXISTS dernier_coup_at BIGINT;
 `);
 
 export default db;

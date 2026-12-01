@@ -17,7 +17,9 @@ services:
     restart: always
 
   backend:
-    build: ../backend
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
     image: ghcr.io/${REGISTRY_OWNER}/backend:${IMAGE_TAG}
     environment:
       - PORT=3000
@@ -33,7 +35,9 @@ services:
     restart: always
 
   frontend:
-    build: ../frontend
+    build:
+      context: ..
+      dockerfile: frontend/Dockerfile
     image: ghcr.io/${REGISTRY_OWNER}/frontend:${IMAGE_TAG}
     ports:
       - "8080:80"

@@ -1,0 +1,7 @@
+# Le contexte de build Docker est la racine du dépôt : on exclut ce qui est lourd ou secret
+**/node_modules
+**/dist
+**/.env
+.git
+.github
+.claude

@@ -48,11 +48,27 @@ function App() {
     const partieEnCoursRef = useRef(partieEnCours);
     const dernierCodePartieRef = useRef(null);
 
-
-
-
-   
-
+    // Met à jour l'Elo des deux joueurs de la partie à partir de l'historique du joueur
+    const actualiserElosPartie = useCallback(async (joueurId, codeCible) => {
+        if (!joueurId || !codeCible) return;
+        try {
+            const res = await fetch(`http://localhost:3000/api/joueurs/${joueurId}/parties`, {
+                credentials: "include",
+                cache: "no-store",
+            });
+            if (!res.ok) return;
+            const partiesJoueur = await res.json();
+            const partieTerminee = Array.isArray(partiesJoueur)
+                ? partiesJoueur.find((p) => String(p.code || "").toUpperCase() === String(codeCible).toUpperCase())
+                : null;
+            if (partieTerminee) {
+                if (partieTerminee.joueur_blanc_elo !== undefined) setEloBlanc(partieTerminee.joueur_blanc_elo);
+                if (partieTerminee.joueur_noir_elo !== undefined) setEloNoir(partieTerminee.joueur_noir_elo);
+            }
+        } catch (err) {
+            console.error("Erreur actualisation Elo des joueurs :", err);
+        }
+    }, []);
 
     const actualiserCompte = useCallback(async () => {
         try {
@@ -66,10 +82,14 @@ function App() {
             const dataCompte = await compteResponse.json();
             setCompte(dataCompte);
             setErreurSauvegarde(null);
+            const codeCible = codePartieRef.current || dernierCodePartieRef.current;
+            if (dataCompte?.id && codeCible) {
+                await actualiserElosPartie(dataCompte.id, codeCible);
+            }
         } catch (error) {
             setErreurSauvegarde(error.message);
         }
-    }, []);
+    }, [actualiserElosPartie]);
 
 
     useEffect(() => {
@@ -82,7 +102,7 @@ function App() {
         partieEnCoursRef.current = partieEnCours;
     }, [partieEnCours]);
 
-   
+
 
 
     // Initialisation ou mise à jour de la connexion socket avec le jeton d'authentification
@@ -107,6 +127,10 @@ function App() {
                 joueur_noir_login: partie.joueur_noir_login ?? partie.joueurNoirLogin,
                 whiteOnline: partie.whiteOnline,
                 blackOnline: partie.blackOnline,
+                reconnexionEnCours: partie.reconnexionEnCours ?? null,
+                tempsBlancMs: partie.tempsBlancMs ?? partie.temps_blanc_ms ?? 300_000,
+                tempsNoirMs: partie.tempsNoirMs ?? partie.temps_noir_ms ?? 300_000,
+                dernierCoupAt: partie.dernierCoupAt ?? partie.dernier_coup_at ?? null,
             };
 
             const moi = Number(compte?.id);
@@ -123,8 +147,11 @@ function App() {
                     : (jeSuisBlanc ? partieNormalisee.joueur_noir_login : partieNormalisee.joueur_blanc_login)
             );
 
+            // Garde l'écran sur l'échiquier si la partie est en cours ou vient de se terminer (pour afficher le résultat)
             if (partieNormalisee.statut === "en_cours") {
-                setPartieEnCours((prev) => prev || { code: partieNormalisee.code, statut: "en_cours" });
+                setPartieEnCours({ code: partieNormalisee.code, statut: "en_cours" });
+                setPage("echiquier");
+            } else if (partieNormalisee.statut === "terminee" && codePartieRef.current && String(partieNormalisee.code).toUpperCase() === String(codePartieRef.current).toUpperCase()) {
                 setPage("echiquier");
             }
         };
@@ -132,7 +159,8 @@ function App() {
         currentSocket.on("partie:etat", handlePartieEtat);
 
 
-        const handlePartieQuittee = ({ code, message }) => {
+        // Gère "partie:quitte" (notamment l'abandon) et actualise le profil / Elo avant le retour au menu
+        const handlePartieQuittee = async ({ code, message }) => {
             const codeEvt = String(code || "").toUpperCase();
             const codeActif = String(codePartieRef.current || "").toUpperCase();
             const codeEnCours = String(partieEnCoursRef.current?.code || "").toUpperCase();
@@ -143,6 +171,10 @@ function App() {
             if (!estMaPartie) return;
 
             setPartieEnCours(null);
+
+            if (compte?.id && !estSpectateur) {
+                await actualiserCompte();
+            }
 
             if (codeActif && codeEvt === codeActif) {
                 setPartieQuittee(message);
@@ -168,7 +200,7 @@ function App() {
             currentSocket.off("partie:quitte", handlePartieQuittee);
             currentSocket.off("partie:spectateurs", handleSpectateurs);
         };
-    }, [token, compte?.id, estSpectateur, modeInvite]);
+    }, [token, compte?.id, estSpectateur, modeInvite, actualiserCompte]);
 
     // Vérifie si l'utilisateur est déjà connecté en récupérant les informations de son compte depuis le backend
     useEffect(() => {
@@ -257,6 +289,11 @@ function App() {
             const partie = await response.json();
             setEstSpectateur(false);
             setCodePartie(partie.code);
+            // Met à jour partieEnCours dès la création afin que le bouton de reprise reflète la nouvelle partie
+            setPartieEnCours({
+                code: partie.code,
+                statut: partie.statut || "en_attente",
+            });
             setToken(partie.token);
             setPage("attente");
         } catch (error) {
@@ -295,7 +332,7 @@ function App() {
     };
 
     // Le serveur enregistre chaque coup, détecte la fin de partie et met à jour l'Elo lui-même.
-    // Quand il annonce "partie:terminee", on recharge seulement le profil pour afficher le nouvel Elo.
+    // Quand il annonce "partie:terminee", on reste sur l'échiquier pour afficher le gagnant et on recharge le profil / les Elo.
     useEffect(() => {
         const currentSocket = socketRef.current;
         if (!compte?.id || !currentSocket || estSpectateur) return undefined;
@@ -312,16 +349,7 @@ function App() {
             if (!concerneMaPartie) return;
 
             setPartieEnCours(null);//ajout
-
-            if (codeActif && codeEvt === codeActif) {
-                setCodePartie(null);
-                setPartieId(null);
-                setPartie(null);
-                setAdversaire(null);
-                setPositionInitiale(new Chess().fen());
-                setNbSpectateurs(0);
-                setPage("choix");
-            }
+            setPartie((prev) => (prev ? { ...prev, statut: "terminee" } : prev));
 
             try {
                 const compteResponse = await fetch("/api/me", {
@@ -334,7 +362,10 @@ function App() {
                 const dataCompte = await compteResponse.json();
                 setCompte(dataCompte);
                 setErreurSauvegarde(null);
-                
+                if (codeEvt) {
+                    await actualiserElosPartie(dataCompte.id, codeEvt);
+                }
+
             } catch (error) {
                 setErreurSauvegarde(error.message);
             }
@@ -344,7 +375,7 @@ function App() {
         return () => {
             currentSocket.off("partie:terminee", handlePartieTerminee);
         };
-    }, [compte?.id, estSpectateur, ]);
+    }, [compte?.id, estSpectateur, actualiserElosPartie]);
     // Retourne à la page de choix de création ou de jonction de partie, en supprimant la partie si l'utilisateur était dans une partie en attente ou en cours.
     const retournerAuChoix = async () => {
         if (estSpectateur) {
@@ -367,9 +398,13 @@ function App() {
                 method: "DELETE",
                 credentials: "include",
             });
+            // Supprime la référence locale si la partie en attente a été annulée en quittant l'écran d'attente
+            setPartieEnCours((prev) =>
+                prev && String(prev.code).toUpperCase() === String(codePartie).toUpperCase() ? null : prev
+            );
         }
         //ajout
-        if (page === "echiquier" && codePartie) {
+        if (page === "echiquier" && codePartie && partie?.statut !== "terminee") {
             setPartieEnCours((prev) => prev || { code: codePartie, statut: "en_cours" });
             socketRef.current?.emit("partie:quitter_salon", { code: codePartie });
         }
@@ -389,7 +424,7 @@ function App() {
         setEstSpectateur(false);
         setPartieQuittee(null);
         setCodePartie(partieActive.code);
-        setPage("echiquier");
+        setPage(partieActive.statut === "en_attente" ? "attente" : "echiquier");
     };
 
     // Déconnecte l'utilisateur en appelant l'API de déconnexion du backend et réinitialise l'état de l'application.
@@ -517,6 +552,11 @@ function App() {
                             blackOnline={partie?.blackOnline}
                             joueurBlancLogin={partie?.joueur_blanc_login}
                             joueurNoirLogin={partie?.joueur_noir_login}
+                            reconnexionEnCours={partie?.reconnexionEnCours}
+                            tempsBlancMs={partie?.tempsBlancMs}
+                            tempsNoirMs={partie?.tempsNoirMs}
+                            dernierCoupAt={partie?.dernierCoupAt}
+                            partieStatut={partie?.statut}
                             estSpectateur={estSpectateur}
                             nbSpectateurs={nbSpectateurs}
                             onPartieTerminee={actualiserCompte}
@@ -540,7 +580,7 @@ function App() {
                             onJoindre={() => {
                                 setPartieQuittee(null);
                                 setPage("joindre");
-                                
+
                             }}
                             onHistorique={() => setPage("historique")}
                             //ajout
@@ -586,6 +626,11 @@ function App() {
                             blackOnline={partie?.blackOnline}
                             joueurBlancLogin={partie?.joueur_blanc_login}
                             joueurNoirLogin={partie?.joueur_noir_login}
+                            reconnexionEnCours={partie?.reconnexionEnCours}
+                            tempsBlancMs={partie?.tempsBlancMs}
+                            tempsNoirMs={partie?.tempsNoirMs}
+                            dernierCoupAt={partie?.dernierCoupAt}
+                            partieStatut={partie?.statut}
                             estSpectateur={true}
                             nbSpectateurs={nbSpectateurs}
                         />
